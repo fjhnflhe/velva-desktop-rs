@@ -25,7 +25,11 @@ pub struct VelvaCover {
     pub medium: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub large: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "dominantColor")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "dominantColor"
+    )]
     pub dominant_color: Option<String>,
 }
 
@@ -60,7 +64,11 @@ pub struct VelvaTrack {
     pub cover: Option<VelvaCover>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "audioVariant")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "audioVariant"
+    )]
     pub audio_variant: Option<VelvaAudioVariant>,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "streamUrl")]
     pub stream_url: Option<String>,
@@ -78,10 +86,7 @@ impl VelvaTrack {
     }
 
     pub fn primary_artist_id(&self) -> &str {
-        self.artists
-            .first()
-            .map(|a| a.id.as_str())
-            .unwrap_or("")
+        self.artists.first().map(|a| a.id.as_str()).unwrap_or("")
     }
 
     pub fn best_cover_url(&self) -> Option<&str> {
@@ -128,7 +133,11 @@ pub struct VelvaWordData {
 pub struct VelvaSyncedLine {
     #[serde(rename = "timeMs")]
     pub time_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none", rename = "durationMs")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "durationMs"
+    )]
     pub duration_ms: Option<u64>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,8 +214,11 @@ pub struct VelvaPlayEventRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VelvaArtistTransition {
+    #[serde(default, rename = "fromArtistId", alias = "from_artist_id")]
     pub from_artist_id: String,
+    #[serde(default, rename = "toArtistId", alias = "to_artist_id")]
     pub to_artist_id: String,
+    #[serde(default)]
     pub count: u64,
 }
 
@@ -264,6 +276,34 @@ pub struct VelvaRecommendationBundle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VelvaTrackMix {
+    pub from_track_id: String,
+    pub to_track_id: String,
+    pub overlap_secs: f32,
+    pub entry_offset_ms: i64,
+    pub volume_mode: String,
+    pub eq_mode: String,
+    pub effect_mode: String,
+    pub preset: String,
+}
+
+impl Default for VelvaTrackMix {
+    fn default() -> Self {
+        Self {
+            from_track_id: String::new(),
+            to_track_id: String::new(),
+            overlap_secs: 4.0,
+            entry_offset_ms: 0,
+            volume_mode: "Overlap".to_string(),
+            eq_mode: "Flat".to_string(),
+            effect_mode: "None".to_string(),
+            preset: "Auto".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VelvaSnapshot {
     #[serde(default)]
     pub favorites: Vec<VelvaTrack>,
@@ -273,6 +313,8 @@ pub struct VelvaSnapshot {
     pub history: Vec<VelvaPlayEventRecord>,
     #[serde(default)]
     pub transitions: Vec<VelvaArtistTransition>,
+    #[serde(default, rename = "trackMixes")]
+    pub track_mixes: Vec<VelvaTrackMix>,
     #[serde(default, rename = "tasteProfile")]
     pub taste_profile: HashMap<String, f64>,
     #[serde(default = "Utc::now", rename = "updatedAt")]
@@ -286,6 +328,7 @@ impl Default for VelvaSnapshot {
             playlists: Vec::new(),
             history: Vec::new(),
             transitions: Vec::new(),
+            track_mixes: Vec::new(),
             taste_profile: HashMap::new(),
             updated_at: Utc::now(),
         }
@@ -302,10 +345,27 @@ impl VelvaSnapshot {
             (local, remote)
         };
 
+        let mut track_mix_map = HashMap::new();
+        for mix in newer.track_mixes.iter().chain(older.track_mixes.iter()) {
+            if !mix.from_track_id.is_empty() && !mix.to_track_id.is_empty() {
+                track_mix_map
+                    .entry((mix.from_track_id.clone(), mix.to_track_id.clone()))
+                    .or_insert_with(|| mix.clone());
+            }
+        }
+        let mut track_mixes: Vec<_> = track_mix_map.into_values().collect();
+        track_mixes.sort_by(|a, b| {
+            (&a.from_track_id, &a.to_track_id).cmp(&(&b.from_track_id, &b.to_track_id))
+        });
+
         // 1. Favoritos: unión deduplicada preservando el orden del más reciente
         let mut fav_seen = HashSet::new();
         let mut favorites = Vec::with_capacity(newer.favorites.len() + older.favorites.len());
-        for t in newer.favorites.into_iter().chain(older.favorites.into_iter()) {
+        for t in newer
+            .favorites
+            .into_iter()
+            .chain(older.favorites.into_iter())
+        {
             if !t.id.is_empty() && fav_seen.insert(t.id.clone()) {
                 favorites.push(t);
             }
@@ -356,7 +416,11 @@ impl VelvaSnapshot {
 
         // 4. Transiciones de Markov: conserva el máximo conteo por arista
         let mut trans_map: HashMap<(String, String), u64> = HashMap::new();
-        for tr in newer.transitions.into_iter().chain(older.transitions.into_iter()) {
+        for tr in newer
+            .transitions
+            .into_iter()
+            .chain(older.transitions.into_iter())
+        {
             if !tr.from_artist_id.is_empty() && !tr.to_artist_id.is_empty() && tr.count > 0 {
                 trans_map
                     .entry((tr.from_artist_id, tr.to_artist_id))
@@ -366,11 +430,13 @@ impl VelvaSnapshot {
         }
         let mut transitions: Vec<VelvaArtistTransition> = trans_map
             .into_iter()
-            .map(|((from_artist_id, to_artist_id), count)| VelvaArtistTransition {
-                from_artist_id,
-                to_artist_id,
-                count,
-            })
+            .map(
+                |((from_artist_id, to_artist_id), count)| VelvaArtistTransition {
+                    from_artist_id,
+                    to_artist_id,
+                    count,
+                },
+            )
             .collect();
         transitions.sort_by(|a, b| b.count.cmp(&a.count));
         transitions.truncate(200);
@@ -386,6 +452,7 @@ impl VelvaSnapshot {
             playlists,
             history,
             transitions,
+            track_mixes,
             taste_profile,
             updated_at,
         }
@@ -394,9 +461,13 @@ impl VelvaSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VelvaSession {
+    #[serde(default, rename = "accessToken", alias = "access_token")]
     pub access_token: String,
+    #[serde(default, rename = "refreshToken", alias = "refresh_token")]
     pub refresh_token: Option<String>,
+    #[serde(default, rename = "userId", alias = "user_id")]
     pub user_id: String,
+    #[serde(default)]
     pub email: Option<String>,
 }
 

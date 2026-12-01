@@ -17,22 +17,22 @@ use eframe::egui::{
     TextureHandle, Ui, Vec2,
 };
 use tokio::sync::Mutex as AsyncMutex;
+use velva_core::models::VelvaTrackMix;
 use velva_core::{
     generate_pairing_pin, pair_and_sync_with_peer, VelvaArchive, VelvaArtistProfile,
     VelvaArtistTransition, VelvaAudioEngine, VelvaAudioQuality, VelvaCatalogClient, VelvaEqPreset,
     VelvaLanSyncServer, VelvaLyricsEngine, VelvaMixCurve, VelvaParsedLyrics, VelvaPlayEventRecord,
-    VelvaPlaybackState, VelvaPlaybackStatus, VelvaPlaylist, VelvaPlaylistDetail, VelvaQrAuthPayload,
-    VelvaRecommendationBundle, VelvaRecommendationEngine, VelvaRelatedArtistItem, VelvaRepeatMode,
-    VelvaSession, VelvaSnapshot, VelvaSupabaseClient, VelvaTrack, VelvaTrackArtist,
-    VELVA_EQ_BAND_LABELS,
+    VelvaPlaybackState, VelvaPlaybackStatus, VelvaPlaylist, VelvaPlaylistDetail,
+    VelvaQrAuthPayload, VelvaRecommendationBundle, VelvaRecommendationEngine,
+    VelvaRelatedArtistItem, VelvaRepeatMode, VelvaSession, VelvaSnapshot, VelvaSupabaseClient,
+    VelvaTrack, VelvaTrackArtist, VELVA_EQ_BAND_LABELS,
 };
 
 use crate::config::{AccentTintMode, VelvaDesktopConfig, VelvaFontFamily, VelvaHomeCache};
 use crate::icons::{paint_icon, VelvaIcon};
 use crate::media::{load_velva_logo_texture, load_velva_window_icon, VelvaMediaCache};
 use crate::player_ui::{
-    format_duration, render_fullscreen_player, render_mini_player_dock, PlayerAction,
-    PlayerUiState,
+    format_duration, render_fullscreen_player, render_mini_player_dock, PlayerAction, PlayerUiState,
 };
 use crate::theme::{Spring1D, VelvaTheme};
 
@@ -283,8 +283,10 @@ struct VelvaDesktopApp {
     last_sync_at: String,
     sync_error: String,
     snapshot: VelvaSnapshot,
+    track_mix_editor: Option<VelvaTrackMix>,
 
     lan_port_input: String,
+    lan_start_attempted: bool,
     lan_peer_input: String,
     lan_pin_input: String,
     archive_path_input: String,
@@ -297,23 +299,39 @@ struct VelvaDesktopApp {
     last_poll_playback: Instant,
     was_focused: bool,
     remote_playback: Option<VelvaPlaybackState>,
+    last_remote_transfer_at: Option<Instant>,
+    remote_playback_track: Option<VelvaTrack>,
     dismissed_remote_updated_at: Option<chrono::DateTime<chrono::Utc>>,
     last_local_push_at: Option<chrono::DateTime<chrono::Utc>>,
     last_local_position_ms: u64,
+    cached_disk_cache_bytes: Option<(u64, Instant)>,
 }
 
 impl VelvaDesktopApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let config = VelvaDesktopConfig::load();
+        let mut config = VelvaDesktopConfig::load();
         VelvaTheme::apply(&cc.egui_ctx, config.font_family, config.ui_scale);
         let logo_tex = load_velva_logo_texture(&cc.egui_ctx);
-        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
         let (tx, rx) = mpsc::channel();
         let catalog = VelvaCatalogClient::default();
         let audio = Arc::new(VelvaAudioEngine::new());
         audio.set_eq_gains(config.eq_gains);
 
-        let snapshot = VelvaDesktopConfig::load_snapshot().unwrap_or_default();
+        let mut snapshot = VelvaDesktopConfig::load_snapshot().unwrap_or_default();
+        for mix in config.track_mixes.drain(..) {
+            if !snapshot.track_mixes.iter().any(|existing| {
+                existing.from_track_id == mix.from_track_id
+                    && existing.to_track_id == mix.to_track_id
+            }) {
+                snapshot.track_mixes.push(mix);
+            }
+        }
+        config.track_mixes.clone_from(&snapshot.track_mixes);
         let favorite_ids: HashSet<String> =
             snapshot.favorites.iter().map(|t| t.id.clone()).collect();
         let shared_snapshot = Arc::new(AsyncMutex::new(snapshot.clone()));
@@ -334,7 +352,7 @@ impl VelvaDesktopApp {
             audio_quality: config.audio_quality,
         }));
 
-       let playback_gen = Arc::new(AtomicU64::new(0));
+        let playback_gen = Arc::new(AtomicU64::new(0));
 
         // Hilo vigía en segundo plano: reproducción continua Wayland incluso minimizado
         let watch_audio = Arc::clone(&audio);
@@ -351,7 +369,12 @@ impl VelvaDesktopApp {
                 let mut playing_seen = false;
                 let mut xfade_triggered_gen: u64 = 0;
                 loop {
-                    std::thread::sleep(Duration::from_millis(240));
+                    let wait_status = watch_audio.status();
+                    std::thread::sleep(if wait_status == VelvaPlaybackStatus::Playing {
+                        Duration::from_millis(240)
+                    } else {
+                        Duration::from_millis(1000)
+                    });
                     let st = watch_audio.status();
                     let cur_gen = watch_gen.load(Ordering::SeqCst);
                     let lead_ms = watch_audio.automix_lead_ms();
@@ -368,7 +391,8 @@ impl VelvaDesktopApp {
 
                     if st == VelvaPlaybackStatus::Playing && !near_end_xfade {
                         playing_seen = true;
-                    } else if near_end_xfade || (playing_seen && st == VelvaPlaybackStatus::Stopped) {
+                    } else if near_end_xfade || (playing_seen && st == VelvaPlaybackStatus::Stopped)
+                    {
                         playing_seen = false;
                         xfade_triggered_gen = cur_gen;
                         let next_step = {
@@ -376,15 +400,20 @@ impl VelvaDesktopApp {
                             if state.queue.is_empty() {
                                 None
                             } else if state.repeat_mode == VelvaRepeatMode::One {
-                                state.queue.get(state.queue_index).cloned().map(|t| (state.queue_index, t, state.audio_quality))
+                                state
+                                    .queue
+                                    .get(state.queue_index)
+                                    .cloned()
+                                    .map(|t| (state.queue_index, t, state.audio_quality))
                             } else {
                                 let next_idx = if state.is_shuffle && state.queue.len() > 1 {
                                     let len = state.queue.len();
-                                    let step = 1 + (std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.subsec_nanos() as usize)
-                                        .unwrap_or(1)
-                                        % (len - 1));
+                                    let step = 1
+                                        + (std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.subsec_nanos() as usize)
+                                            .unwrap_or(1)
+                                            % (len - 1));
                                     (state.queue_index + step) % len
                                 } else if state.queue_index + 1 < state.queue.len() {
                                     state.queue_index + 1
@@ -395,7 +424,11 @@ impl VelvaDesktopApp {
                                 };
                                 if next_idx < state.queue.len() {
                                     state.queue_index = next_idx;
-                                    state.queue.get(next_idx).cloned().map(|t| (next_idx, t, state.audio_quality))
+                                    state
+                                        .queue
+                                        .get(next_idx)
+                                        .cloned()
+                                        .map(|t| (next_idx, t, state.audio_quality))
                                 } else {
                                     None
                                 }
@@ -422,9 +455,13 @@ impl VelvaDesktopApp {
                                         lyrics_cat.http_client(),
                                         None,
                                         &lyrics_track,
-                                    ).await;
+                                    )
+                                    .await;
                                     if lyrics_gen.load(Ordering::SeqCst) == my_gen {
-                                        let _ = lyrics_tx.send(VelvaAppEvent::LyricsLoaded(lyrics_track.id, parsed));
+                                        let _ = lyrics_tx.send(VelvaAppEvent::LyricsLoaded(
+                                            lyrics_track.id,
+                                            parsed,
+                                        ));
                                     }
                                 });
 
@@ -433,12 +470,21 @@ impl VelvaDesktopApp {
                                         if gen_ref.load(Ordering::SeqCst) != my_gen {
                                             return;
                                         }
-                                        if aud.play_resolved_at(t_play.clone(), &stream, 0).await.is_ok() {
+                                        if aud
+                                            .play_resolved_at(t_play.clone(), &stream, 0)
+                                            .await
+                                            .is_ok()
+                                        {
                                             if gen_ref.load(Ordering::SeqCst) != my_gen {
                                                 return;
                                             }
-                                            let started_track = aud.current_track().unwrap_or(t_play);
-                                            let _ = txx.send(VelvaAppEvent::BackgroundTrackAdvanced(next_idx, started_track));
+                                            let started_track =
+                                                aud.current_track().unwrap_or(t_play);
+                                            let _ =
+                                                txx.send(VelvaAppEvent::BackgroundTrackAdvanced(
+                                                    next_idx,
+                                                    started_track,
+                                                ));
                                         }
                                     }
                                     Err(e) => {
@@ -555,7 +601,9 @@ impl VelvaDesktopApp {
             last_sync_at: String::new(),
             sync_error: String::new(),
             snapshot,
+            track_mix_editor: None,
             lan_port_input: "7474".to_string(),
+            lan_start_attempted: false,
             lan_peer_input: String::new(),
             lan_pin_input: String::new(),
             archive_path_input: "/tmp/velva_backup.velva".to_string(),
@@ -565,9 +613,12 @@ impl VelvaDesktopApp {
             last_poll_playback: Instant::now() - Duration::from_secs(10),
             was_focused: true,
             remote_playback: None,
+            last_remote_transfer_at: None,
+            remote_playback_track: None,
             dismissed_remote_updated_at: None,
             last_local_push_at: None,
             last_local_position_ms: 0,
+            cached_disk_cache_bytes: None,
         };
 
         app.audio.set_automix_params(
@@ -585,6 +636,7 @@ impl VelvaDesktopApp {
         if app.session.is_some() {
             app.poll_playback_state();
         }
+        app.start_lan_server();
         app
     }
 
@@ -624,7 +676,10 @@ impl VelvaDesktopApp {
 
     fn load_trending(&self) {
         let catalog = self.catalog.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
         self.rt.spawn(async move {
             match catalog.get_trending_tracks().await {
                 Ok(tracks) => {
@@ -645,7 +700,10 @@ impl VelvaDesktopApp {
         if let Some(def) = HOME_MIXES.iter().find(|m| m.number == mix_num) {
             if let Some(q) = def.query {
                 let catalog = self.catalog.clone();
-                let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+                let tx = RepaintSender {
+                    tx: self.tx.clone(),
+                    ctx: self.egui_ctx.clone(),
+                };
                 let query = q.to_string();
                 self.busy = true;
                 self.status = format!("Cargando {}...", def.title);
@@ -763,7 +821,10 @@ impl VelvaDesktopApp {
             .collect();
 
         let fallback = self.trending.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
 
         self.rt.spawn(async move {
             let mut engine = rec_engine.lock().await;
@@ -805,7 +866,10 @@ impl VelvaDesktopApp {
         self.search_history.truncate(8);
 
         let catalog = self.catalog.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
         self.busy = true;
         self.status = format!("Buscando \"{q}\"...");
         self.rt.spawn(async move {
@@ -854,7 +918,10 @@ impl VelvaDesktopApp {
         let seed_id = seed.id.clone();
         let bg_queue = Arc::clone(&self.bg_queue);
         let fallback_trending = self.trending.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
 
         self.rt.spawn(async move {
             let mut engine = rec_engine.lock().await;
@@ -867,11 +934,19 @@ impl VelvaDesktopApp {
                 radio.into_iter().filter(|t| t.id != seed_id).collect();
             if follow_ups.is_empty() {
                 if let Ok(extra) = catalog.search_tracks(seed.primary_artist_name()).await {
-                    follow_ups = extra.into_iter().filter(|t| t.id != seed_id).take(15).collect();
+                    follow_ups = extra
+                        .into_iter()
+                        .filter(|t| t.id != seed_id)
+                        .take(15)
+                        .collect();
                 }
             }
             if follow_ups.is_empty() {
-                follow_ups = fallback_trending.into_iter().filter(|t| t.id != seed_id).take(15).collect();
+                follow_ups = fallback_trending
+                    .into_iter()
+                    .filter(|t| t.id != seed_id)
+                    .take(15)
+                    .collect();
             }
 
             if let Ok(mut bg) = bg_queue.lock() {
@@ -896,11 +971,12 @@ impl VelvaDesktopApp {
         }
         let next_idx = if self.is_shuffle && self.queue.len() > 1 {
             let len = self.queue.len();
-            let step = 1 + (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1)
-                % (len - 1));
+            let step = 1
+                + (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as usize)
+                    .unwrap_or(1)
+                    % (len - 1));
             (self.queue_index + step) % len
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
@@ -934,10 +1010,11 @@ impl VelvaDesktopApp {
     }
 
     fn push_playback_state(&mut self) {
-        let Some(sess) = &self.session else {
-            return;
-        };
-        let user_id = sess.user_id.clone();
+        let session = self.session.clone();
+        let user_id = session
+            .as_ref()
+            .map(|session| session.user_id.clone())
+            .unwrap_or_default();
         let device_id = self.config.device_id.clone();
         let device_name = format!("Velva Desktop ({})", whoami_device_name());
         let current_track = self.audio.current_track();
@@ -965,10 +1042,20 @@ impl VelvaDesktopApp {
             updated_at: now,
         };
 
+        if let Some(server) = &self.lan_server {
+            let local_playback = Arc::clone(&server.local_playback);
+            let local_state = state.clone();
+            self.rt.spawn(async move {
+                *local_playback.lock().await = Some(local_state);
+            });
+        }
+
+        let Some(sess) = session else {
+            return;
+        };
         let client = self.supabase.clone();
-        let sess_clone = sess.clone();
         self.rt.spawn(async move {
-            let _ = client.push_playback_state(&sess_clone, &state).await;
+            let _ = client.push_playback_state(&sess, &state).await;
         });
     }
 
@@ -978,16 +1065,40 @@ impl VelvaDesktopApp {
         };
         let client = self.supabase.clone();
         let sess_clone = sess.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
+        let previous = self.remote_playback.as_ref().map(|state| {
+            (
+                state.updated_at,
+                state.is_playing,
+                state.device_id.clone(),
+                state.target_device_id.clone(),
+            )
+        });
         self.last_poll_playback = Instant::now();
         self.rt.spawn(async move {
             if let Ok(state) = client.pull_playback_state(&sess_clone).await {
-                let _ = tx.send(VelvaAppEvent::RemotePlaybackPulled(state, false));
+                let changed = match (state.as_ref(), previous.as_ref()) {
+                    (Some(state), Some(previous)) => {
+                        state.updated_at != previous.0
+                            || state.is_playing != previous.1
+                            || state.device_id != previous.2
+                            || state.target_device_id != previous.3
+                    }
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+                if changed {
+                    let _ = tx.send(VelvaAppEvent::RemotePlaybackPulled(state, false));
+                }
             }
         });
     }
 
     fn resume_remote_playback(&mut self, state: &VelvaPlaybackState) {
+        self.last_remote_transfer_at = Some(Instant::now());
         let Some(track) = state
             .track_json
             .as_deref()
@@ -1103,7 +1214,9 @@ impl VelvaDesktopApp {
                         count: 1,
                     });
                     if self.snapshot.transitions.len() > 200 {
-                        self.snapshot.transitions.sort_by(|a, b| b.count.cmp(&a.count));
+                        self.snapshot
+                            .transitions
+                            .sort_by(|a, b| b.count.cmp(&a.count));
                         self.snapshot.transitions.truncate(200);
                     }
                 }
@@ -1162,7 +1275,10 @@ impl VelvaDesktopApp {
         let gen_lyrics = Arc::clone(&self.playback_gen);
         let catalog = self.catalog.clone();
         let audio = Arc::clone(&self.audio);
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
         let track_clone = track.clone();
         let quality = self.audio_quality;
 
@@ -1171,12 +1287,8 @@ impl VelvaDesktopApp {
         let tx_lyrics = tx.clone();
         let track_lyrics = track.clone();
         self.rt.spawn(async move {
-            let parsed = VelvaLyricsEngine::fetch_lyrics_for_track(
-                &http_lyrics,
-                None,
-                &track_lyrics,
-            )
-            .await;
+            let parsed =
+                VelvaLyricsEngine::fetch_lyrics_for_track(&http_lyrics, None, &track_lyrics).await;
             if gen_lyrics.load(Ordering::SeqCst) == my_gen {
                 let _ = tx_lyrics.send(VelvaAppEvent::LyricsLoaded(track_lyrics.id, parsed));
             }
@@ -1231,11 +1343,12 @@ impl VelvaDesktopApp {
         }
         let next_idx = if self.is_shuffle && self.queue.len() > 1 {
             let len = self.queue.len();
-            let step = 1 + (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1)
-                % (len - 1));
+            let step = 1
+                + (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as usize)
+                    .unwrap_or(1)
+                    % (len - 1));
             (self.queue_index + step) % len
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
@@ -1278,7 +1391,10 @@ impl VelvaDesktopApp {
         let rec_engine = Arc::clone(&self.rec_engine);
         let events = self.snapshot.history.clone();
         let transitions = self.snapshot.transitions.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
         self.rt.spawn(async move {
             let mut engine = rec_engine.lock().await;
             let tracks = engine
@@ -1292,7 +1408,10 @@ impl VelvaDesktopApp {
         self.busy = true;
         self.status = format!("Cargando artista {name}...");
         let catalog = self.catalog.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
         self.rt.spawn(async move {
             match catalog
                 .fetch_artist_profile(&name, browse_id.as_deref())
@@ -1312,7 +1431,10 @@ impl VelvaDesktopApp {
         self.busy = true;
         self.status = "Cargando álbum / playlist...".to_string();
         let catalog = self.catalog.clone();
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
         self.rt.spawn(async move {
             match catalog.get_playlist_by_id(&playlist_id).await {
                 Ok(detail) => {
@@ -1350,7 +1472,12 @@ impl VelvaDesktopApp {
     }
 
     fn toggle_like(&mut self, track: &VelvaTrack) {
-        if let Some(pos) = self.snapshot.favorites.iter().position(|t| t.id == track.id) {
+        if let Some(pos) = self
+            .snapshot
+            .favorites
+            .iter()
+            .position(|t| t.id == track.id)
+        {
             self.snapshot.favorites.remove(pos);
             self.favorite_ids.remove(&track.id);
             self.snapshot.updated_at = Utc::now();
@@ -1492,7 +1619,13 @@ impl VelvaDesktopApp {
         });
     }
 
-    fn sync_shared_snapshot(&self) {
+    fn sync_shared_snapshot(&mut self) {
+        if self.config.track_mixes != self.snapshot.track_mixes {
+            self.config
+                .track_mixes
+                .clone_from(&self.snapshot.track_mixes);
+            self.config.save();
+        }
         let snap = self.snapshot.clone();
         let revision = self.snapshot_revision.fetch_add(1, Ordering::AcqRel) + 1;
         let latest_revision = Arc::clone(&self.snapshot_revision);
@@ -1509,6 +1642,665 @@ impl VelvaDesktopApp {
         });
     }
 
+    fn open_track_mix_editor(&mut self, from: &VelvaTrack, to: &VelvaTrack) {
+        let mut mix = self
+            .snapshot
+            .track_mixes
+            .iter()
+            .find(|mix| mix.from_track_id == from.id && mix.to_track_id == to.id)
+            .cloned()
+            .unwrap_or_default();
+        mix.from_track_id.clone_from(&from.id);
+        mix.to_track_id.clone_from(&to.id);
+        self.track_mix_editor = Some(mix);
+    }
+
+    fn save_track_mix(&mut self, mix: VelvaTrackMix) {
+        if let Some(existing) = self.snapshot.track_mixes.iter_mut().find(|existing| {
+            existing.from_track_id == mix.from_track_id && existing.to_track_id == mix.to_track_id
+        }) {
+            *existing = mix;
+        } else {
+            self.snapshot.track_mixes.push(mix);
+        }
+        self.snapshot.updated_at = Utc::now();
+        self.config
+            .track_mixes
+            .clone_from(&self.snapshot.track_mixes);
+        self.config.save();
+        self.sync_shared_snapshot();
+    }
+
+    fn render_track_mix_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut mix) = self.track_mix_editor.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut preview = false;
+        let mut cancel = false;
+        let from_track = self
+            .audio
+            .current_track()
+            .filter(|track| track.id == mix.from_track_id)
+            .or_else(|| {
+                self.queue
+                    .iter()
+                    .chain(self.snapshot.favorites.iter())
+                    .chain(self.local_tracks.iter())
+                    .chain(self.trending.iter())
+                    .chain(self.search_results.iter())
+                    .chain(
+                        self.drilldown
+                            .as_ref()
+                            .and_then(|page| match page {
+                                DrilldownPage::Playlist(detail) => Some(detail.tracks.as_slice()),
+                                DrilldownPage::Artist(_) => None,
+                            })
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .find(|track| track.id == mix.from_track_id)
+                    .cloned()
+            });
+        let to_track = self
+            .queue
+            .iter()
+            .chain(self.snapshot.favorites.iter())
+            .chain(self.local_tracks.iter())
+            .chain(self.trending.iter())
+            .chain(self.search_results.iter())
+            .chain(
+                self.drilldown
+                    .as_ref()
+                    .and_then(|page| match page {
+                        DrilldownPage::Playlist(detail) => Some(detail.tracks.as_slice()),
+                        DrilldownPage::Artist(_) => None,
+                    })
+                    .into_iter()
+                    .flatten(),
+            )
+            .find(|track| track.id == mix.to_track_id)
+            .cloned();
+        let accent = VelvaTheme::vibrant_accent_color(self.media.ambient.blended_color(false));
+
+        egui::Area::new(egui::Id::new("velva_track_mix_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::ZERO)
+            .show(ctx, |ui| {
+                let screen = ctx.screen_rect();
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                );
+                if ui.allocate_rect(screen, Sense::click()).clicked() {
+                    open = false;
+                }
+            });
+
+        let rt = &self.rt;
+        let media = &mut self.media;
+        egui::Window::new("Editar transición")
+            .id(egui::Id::new("velva_track_mix_editor"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .frame(VelvaTheme::elevated_modal_frame().inner_margin(egui::Margin::same(22)))
+            .min_width(520.0)
+            .max_width(520.0)
+            .show(ctx, |ui| {
+                ui.set_width(476.0);
+                let (header_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+                let cancel_rect = Rect::from_min_size(
+                    header_rect.left_top(),
+                    Vec2::new(76.0, header_rect.height()),
+                );
+                if ui
+                    .interact(
+                        cancel_rect,
+                        ui.make_persistent_id("velva_mix_cancel"),
+                        Sense::click(),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                ui.painter().text(
+                    cancel_rect.left_center() + Vec2::new(2.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Cancelar",
+                    FontId::proportional(13.0),
+                    VelvaTheme::TEXT_SECONDARY,
+                );
+
+                let save_rect = Rect::from_min_size(
+                    Pos2::new(header_rect.right() - 78.0, header_rect.top() + 2.0),
+                    Vec2::new(78.0, 32.0),
+                );
+                let save_resp = ui.interact(
+                    save_rect,
+                    ui.make_persistent_id("velva_mix_save"),
+                    Sense::click(),
+                );
+                ui.painter()
+                    .rect_filled(save_rect, CornerRadius::same(16), Color32::WHITE);
+                ui.painter().text(
+                    save_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Guardar",
+                    VelvaTheme::bold_font_id(13.0),
+                    Color32::BLACK,
+                );
+                if save_resp.clicked() {
+                    save = true;
+                }
+                let center_x = (cancel_rect.right() + save_rect.left()) * 0.5;
+                let title_pos = Pos2::new(center_x, header_rect.center().y);
+                ui.painter().text(
+                    title_pos - Vec2::new(28.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Editar transición",
+                    VelvaTheme::bold_font_id(17.0),
+                    VelvaTheme::TEXT_PRIMARY,
+                );
+                let auto_badge = mix.preset == "Auto";
+                let badge_text = if auto_badge { "AUTO" } else { "CUSTOM" };
+                let badge_rect = Rect::from_center_size(
+                    Pos2::new(center_x + 91.0, header_rect.center().y),
+                    Vec2::new(if auto_badge { 42.0 } else { 54.0 }, 20.0),
+                );
+                ui.painter().rect_filled(
+                    badge_rect,
+                    CornerRadius::same(10),
+                    if auto_badge {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45)
+                    } else {
+                        VelvaTheme::FILL_DEFAULT
+                    },
+                );
+                ui.painter().text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    badge_text,
+                    VelvaTheme::bold_font_id(9.0),
+                    if auto_badge {
+                        accent
+                    } else {
+                        VelvaTheme::TEXT_SECONDARY
+                    },
+                );
+                ui.add_space(12.0);
+
+                let mut paint_track_lane =
+                    |ui: &mut Ui, track: Option<&VelvaTrack>, label: &str| {
+                        ui.horizontal(|ui| {
+                            if let Some(track) = track {
+                                let thumb = track
+                                    .best_cover_url()
+                                    .and_then(|url| media.get_thumb(rt, url));
+                                let (cover_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                                VelvaTheme::paint_cover_art(
+                                    ui,
+                                    cover_rect,
+                                    9.0,
+                                    thumb.as_ref(),
+                                    false,
+                                    None,
+                                );
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&track.title)
+                                                .size(14.5)
+                                                .strong()
+                                                .color(VelvaTheme::TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(track.primary_artist_name())
+                                                .size(12.5)
+                                                .color(VelvaTheme::TEXT_SECONDARY),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            } else {
+                                ui.add_space(48.0);
+                                ui.label(
+                                    RichText::new(if label.contains("OUT") {
+                                        "Pista saliente"
+                                    } else {
+                                        "Pista entrante"
+                                    })
+                                    .color(VelvaTheme::TEXT_MUTED),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let badge = egui::Frame::new()
+                                    .fill(VelvaTheme::FILL_DEFAULT)
+                                    .stroke(Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(8, 4));
+                                badge.show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(label)
+                                            .size(9.5)
+                                            .strong()
+                                            .color(VelvaTheme::TEXT_SECONDARY),
+                                    );
+                                });
+                            });
+                        });
+                    };
+                paint_track_lane(ui, from_track.as_ref(), "SALIENTE · OUT");
+                ui.add_space(8.0);
+
+                let (wave_rect, wave_resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 168.0),
+                    Sense::click_and_drag(),
+                );
+                ui.painter().rect_filled(
+                    wave_rect,
+                    CornerRadius::same(16),
+                    Color32::from_rgba_unmultiplied(10, 12, 18, 230),
+                );
+                ui.painter().rect_stroke(
+                    wave_rect,
+                    CornerRadius::same(16),
+                    Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(pointer) = wave_resp
+                    .interact_pointer_pos()
+                    .filter(|_| wave_resp.dragged())
+                {
+                    mix.entry_offset_ms = (((pointer.x - wave_rect.center().x)
+                        / wave_rect.width().max(1.0))
+                        * 6_000.0)
+                        .round()
+                        .clamp(-3_000.0, 3_000.0) as i64;
+                    mix.preset = "Custom".to_string();
+                }
+                let overlap_start = 0.22_f32;
+                let overlap_end = 0.78_f32;
+                let offset_fraction = mix.entry_offset_ms as f32 / 6_000.0;
+                let track_seed = |track_id: &str| {
+                    track_id.bytes().fold(2_166_136_261_u32, |hash, byte| {
+                        (hash ^ byte as u32).wrapping_mul(16_777_619)
+                    })
+                };
+                let seed_out = track_seed(&mix.from_track_id);
+                let seed_in = track_seed(&mix.to_track_id);
+                let upper_center = wave_rect.top() + wave_rect.height() * 0.31;
+                let lower_center = wave_rect.top() + wave_rect.height() * 0.69;
+                let lane_amplitude = wave_rect.height() * 0.17;
+                let bar_w = 3.2;
+                for idx in 0..64 {
+                    let t = idx as f32 / 63.0;
+                    let out_x = wave_rect.left() + t * overlap_end * wave_rect.width();
+                    let in_t = t * (1.0 - overlap_start) + overlap_start + offset_fraction * 0.18;
+                    let in_x = wave_rect.left() + in_t * wave_rect.width();
+                    let noise_out =
+                        ((seed_out.wrapping_add(idx * 0x9E37) >> 8) & 0xFF) as f32 / 255.0;
+                    let noise_in =
+                        ((seed_in.wrapping_add(idx * 0x85EB) >> 8) & 0xFF) as f32 / 255.0;
+                    let pulse_out = (0.28 + noise_out * 0.72)
+                        * (0.72
+                            + 0.28
+                                * ((idx as f32 * 0.43 + seed_out as f32 * 0.000_001)
+                                    .sin()
+                                    .abs()));
+                    let pulse_in = (0.28 + noise_in * 0.72)
+                        * (0.72
+                            + 0.28
+                                * ((idx as f32 * 0.39 + seed_in as f32 * 0.000_001).sin().abs()));
+                    let out_fade = if t > 0.72 { (1.0 - t) / 0.28 } else { 1.0 };
+                    let in_fade = if t < 0.28 { t / 0.28 } else { 1.0 };
+                    let out_h = (pulse_out * out_fade.max(0.10) * lane_amplitude).max(3.0);
+                    let in_h = (pulse_in * in_fade.max(0.10) * lane_amplitude).max(3.0);
+                    let out_blend = t >= overlap_start;
+                    let in_blend = in_t >= overlap_start && in_t <= overlap_end;
+                    let out_color = if out_blend {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                    } else {
+                        VelvaTheme::white_alpha(75)
+                    };
+                    let in_color = if in_blend {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 230)
+                    } else {
+                        VelvaTheme::white_alpha(75)
+                    };
+                    let out_rect = Rect::from_center_size(
+                        Pos2::new(out_x, upper_center),
+                        Vec2::new(bar_w, out_h),
+                    );
+                    let in_rect = Rect::from_center_size(
+                        Pos2::new(in_x, lower_center),
+                        Vec2::new(bar_w, in_h),
+                    );
+                    if wave_rect.contains(out_rect.center()) {
+                        ui.painter()
+                            .rect_filled(out_rect, CornerRadius::same(2), out_color);
+                    }
+                    if wave_rect.contains(in_rect.center()) {
+                        ui.painter()
+                            .rect_filled(in_rect, CornerRadius::same(2), in_color);
+                    }
+                }
+
+                let volume_curve = |t: f32, incoming: bool| {
+                    let mode = mix.volume_mode.as_str();
+                    let preset = mix.preset.as_str();
+                    let t = t.clamp(0.0, 1.0);
+                    if mode == "Fade in / Cut" || mode == "Cut" {
+                        if incoming {
+                            if t > 0.16 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        } else if t < 0.84 {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        let curved = match preset {
+                            "Fade" => t,
+                            "Rise" => t * t,
+                            "Blend" => t * t * (3.0 - 2.0 * t),
+                            _ => t,
+                        };
+                        let amount = if mode == "Overlap" {
+                            0.35 + curved * 0.65
+                        } else {
+                            curved
+                        };
+                        if incoming {
+                            amount
+                        } else {
+                            1.0 - amount
+                        }
+                    }
+                };
+                for idx in 0..32 {
+                    let t0 = idx as f32 / 31.0;
+                    let t1 = (idx + 1) as f32 / 31.0;
+                    let x0 = wave_rect.left()
+                        + (overlap_start + t0 * (overlap_end - overlap_start)) * wave_rect.width();
+                    let x1 = wave_rect.left()
+                        + (overlap_start + t1 * (overlap_end - overlap_start)) * wave_rect.width();
+                    let out_y0 =
+                        upper_center + (0.5 - volume_curve(t0, false)) * lane_amplitude * 1.65;
+                    let out_y1 =
+                        upper_center + (0.5 - volume_curve(t1, false)) * lane_amplitude * 1.65;
+                    let in_y0 =
+                        lower_center + (0.5 - volume_curve(t0, true)) * lane_amplitude * 1.65;
+                    let in_y1 =
+                        lower_center + (0.5 - volume_curve(t1, true)) * lane_amplitude * 1.65;
+                    ui.painter().line_segment(
+                        [Pos2::new(x0, out_y0), Pos2::new(x1, out_y1)],
+                        Stroke::new(2.4_f32, Color32::WHITE),
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(x0, in_y0), Pos2::new(x1, in_y1)],
+                        Stroke::new(2.4_f32, accent),
+                    );
+                }
+
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(wave_rect.left() + 10.0, wave_rect.center().y),
+                        Pos2::new(wave_rect.right() - 10.0, wave_rect.center().y),
+                    ],
+                    Stroke::new(1.0_f32, VelvaTheme::white_alpha(26)),
+                );
+                let duration_label = format!(
+                    "{} compases · {:.1} s",
+                    (mix.overlap_secs / 2.0).round().max(1.0) as u32,
+                    mix.overlap_secs
+                );
+                let pill_rect = Rect::from_center_size(
+                    Pos2::new(wave_rect.center().x, wave_rect.bottom() - 16.0),
+                    Vec2::new(224.0, 28.0),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(14),
+                    Color32::from_rgba_unmultiplied(9, 11, 17, 245),
+                );
+                ui.painter().rect_stroke(
+                    pill_rect,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    duration_label,
+                    FontId::proportional(11.5),
+                    VelvaTheme::TEXT_PRIMARY,
+                );
+                let minus_rect = Rect::from_center_size(
+                    Pos2::new(pill_rect.left() + 17.0, pill_rect.center().y),
+                    Vec2::splat(26.0),
+                );
+                let plus_rect = Rect::from_center_size(
+                    Pos2::new(pill_rect.right() - 17.0, pill_rect.center().y),
+                    Vec2::splat(26.0),
+                );
+                for (rect, label) in [(minus_rect, "−"), (plus_rect, "+")] {
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        VelvaTheme::bold_font_id(14.0),
+                        Color32::WHITE,
+                    );
+                }
+                if wave_resp.clicked() {
+                    if let Some(pointer) = wave_resp.interact_pointer_pos() {
+                        if minus_rect.contains(pointer) {
+                            mix.overlap_secs = (mix.overlap_secs - 0.5).max(1.0);
+                            mix.preset = "Custom".to_string();
+                        } else if plus_rect.contains(pointer) {
+                            mix.overlap_secs = (mix.overlap_secs + 0.5).min(12.0);
+                            mix.preset = "Custom".to_string();
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                paint_track_lane(ui, to_track.as_ref(), "ENTRANTE · IN");
+
+                ui.add_space(16.0);
+                let card_gap = 8.0;
+                let card_width = (ui.available_width() - card_gap * 2.0) / 3.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = card_gap;
+                    let card = |ui: &mut Ui, title: &str, value: &str, id: &str| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(card_width, 54.0), Sense::click());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(12),
+                            Color32::from_rgba_unmultiplied(21, 24, 32, 235),
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(12),
+                            Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            rect.left_top() + Vec2::new(12.0, 8.0),
+                            egui::Align2::LEFT_TOP,
+                            title,
+                            FontId::proportional(10.5),
+                            VelvaTheme::TEXT_SECONDARY,
+                        );
+                        ui.painter().text(
+                            rect.left_bottom() + Vec2::new(12.0, -9.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            value,
+                            VelvaTheme::bold_font_id(11.5),
+                            VelvaTheme::TEXT_PRIMARY,
+                        );
+                        response.on_hover_text(id).clicked()
+                    };
+                    let volume_display = match mix.volume_mode.as_str() {
+                        "Crossfade" | "Smooth crossfade" => "Smooth crossfade",
+                        "Cut" | "Fade in / Cut" => "Fade in / Cut",
+                        _ => "Overlap",
+                    };
+                    if card(ui, "Volume", volume_display, "Change volume transition") {
+                        mix.volume_mode = match volume_display {
+                            "Overlap" => "Smooth crossfade",
+                            "Smooth crossfade" => "Fade in / Cut",
+                            _ => "Overlap",
+                        }
+                        .to_string();
+                        mix.preset = "Custom".to_string();
+                    }
+                    let eq_display = match mix.eq_mode.as_str() {
+                        "End bass swap" | "Center bass swap" => "Center bass swap",
+                        "Low cut" => "Low cut",
+                        _ => "Flat",
+                    };
+                    if card(ui, "EQ", eq_display, "Change EQ transition") {
+                        mix.eq_mode = match eq_display {
+                            "Center bass swap" => "Low cut",
+                            "Low cut" => "Flat",
+                            _ => "Center bass swap",
+                        }
+                        .to_string();
+                        mix.preset = "Custom".to_string();
+                    }
+                    if card(ui, "Effects", &mix.effect_mode, "Change transition effect") {
+                        mix.effect_mode = match mix.effect_mode.as_str() {
+                            "Low pass" => "Echo out",
+                            "Echo out" => "None",
+                            _ => "Low pass",
+                        }
+                        .to_string();
+                        mix.preset = "Custom".to_string();
+                    }
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for preset in ["Auto", "Fade", "Rise", "Blend"] {
+                        let label = if preset == "Auto" { "✦ Auto" } else { preset };
+                        let active = mix.preset == preset;
+                        if ui
+                            .add_sized(
+                                [72.0, 30.0],
+                                egui::Button::new(RichText::new(label).size(11.5).strong().color(
+                                    if active {
+                                        Color32::BLACK
+                                    } else {
+                                        VelvaTheme::TEXT_SECONDARY
+                                    },
+                                ))
+                                .fill(if active {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgba_unmultiplied(23, 26, 34, 235)
+                                })
+                                .stroke(Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER))
+                                .corner_radius(CornerRadius::same(15)),
+                            )
+                            .clicked()
+                        {
+                            mix.preset = preset.to_string();
+                            match preset {
+                                "Auto" => {
+                                    mix.overlap_secs = 4.0;
+                                    mix.volume_mode = "Overlap".to_string();
+                                    mix.eq_mode = "Center bass swap".to_string();
+                                    mix.effect_mode = "Low pass".to_string();
+                                }
+                                "Fade" => {
+                                    mix.overlap_secs = 4.0;
+                                    mix.volume_mode = "Smooth crossfade".to_string();
+                                    mix.eq_mode = "Low cut".to_string();
+                                    mix.effect_mode = "Echo out".to_string();
+                                }
+                                "Rise" => {
+                                    mix.overlap_secs = 6.0;
+                                    mix.volume_mode = "Smooth crossfade".to_string();
+                                    mix.eq_mode = "Center bass swap".to_string();
+                                    mix.effect_mode = "Low pass".to_string();
+                                }
+                                "Blend" => {
+                                    mix.overlap_secs = 8.0;
+                                    mix.volume_mode = "Overlap".to_string();
+                                    mix.eq_mode = "Flat".to_string();
+                                    mix.effect_mode = "None".to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("▶ Preview 8s")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(VelvaTheme::TEXT_PRIMARY),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(
+                                    accent.r(),
+                                    accent.g(),
+                                    accent.b(),
+                                    42,
+                                ))
+                                .stroke(Stroke::new(1.0_f32, accent))
+                                .corner_radius(CornerRadius::same(16)),
+                            )
+                            .clicked()
+                        {
+                            preview = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel {
+            open = false;
+        }
+        if preview {
+            if let Some(track) = from_track {
+                let preview_position = track.duration_ms.saturating_sub(8_000);
+                if self.audio.current_track().map(|current| current.id) == Some(track.id.clone()) {
+                    if let Err(error) = self.audio.seek_ms(preview_position) {
+                        self.status = format!("No se pudo iniciar la previsualización: {error}");
+                    }
+                } else {
+                    self.play_track_at(track, preview_position);
+                }
+            } else {
+                self.status = "No se encontró la pista saliente para previsualizar".to_string();
+            }
+        }
+        if save {
+            self.save_track_mix(mix.clone());
+            open = false;
+        }
+        self.track_mix_editor = open.then_some(mix);
+    }
+
     fn stop_lan_server(&mut self) {
         if let Some(mut srv) = self.lan_server.take() {
             srv.stop();
@@ -1517,14 +2309,29 @@ impl VelvaDesktopApp {
     }
 
     fn start_lan_server(&mut self) {
+        self.lan_start_attempted = true;
         self.stop_lan_server();
         let port = self.lan_port_input.trim().parse::<u16>().unwrap_or(7474);
         let pin = generate_pairing_pin();
         let shared = Arc::clone(&self.shared_snapshot);
-        let tx = RepaintSender { tx: self.tx.clone(), ctx: self.egui_ctx.clone() };
+        let tx = RepaintSender {
+            tx: self.tx.clone(),
+            ctx: self.egui_ctx.clone(),
+        };
+        let activity_ctx = self.egui_ctx.clone();
+        let on_activity: Arc<dyn Fn() + Send + Sync> =
+            Arc::new(move || activity_ctx.request_repaint());
         self.busy = true;
         self.rt.spawn(async move {
-            match VelvaLanSyncServer::start(port, "Velva Desktop".to_string(), pin, shared).await {
+            match VelvaLanSyncServer::start(
+                port,
+                "Velva Desktop".to_string(),
+                pin,
+                shared,
+                Some(on_activity),
+            )
+            .await
+            {
                 Ok(srv) => {
                     let _ = tx.send(VelvaAppEvent::LanHostStarted(srv));
                 }
@@ -1536,15 +2343,6 @@ impl VelvaDesktopApp {
     }
 
     fn poll_events(&mut self) {
-        if let Some(server) = &self.lan_server {
-            if let Ok(mut pending) = server.pending_playback.try_lock() {
-                if let Some(state) = pending.take() {
-                    let _ = self
-                        .tx
-                        .send(VelvaAppEvent::RemotePlaybackPulled(Some(state), true));
-                }
-            }
-        }
         while let Ok(ev) = self.rx.try_recv() {
             self.busy = false;
             match ev {
@@ -1671,8 +2469,12 @@ impl VelvaDesktopApp {
                 VelvaAppEvent::SyncPulled(Some(remote)) => {
                     self.sync_error.clear();
                     self.snapshot = VelvaSnapshot::merge(self.snapshot.clone(), remote);
-                    self.favorite_ids =
-                        self.snapshot.favorites.iter().map(|t| t.id.clone()).collect();
+                    self.favorite_ids = self
+                        .snapshot
+                        .favorites
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
                     self.last_sync_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
                     self.status = format!("Nube sincronizada ({})", self.last_sync_at);
                     self.sync_shared_snapshot();
@@ -1690,13 +2492,19 @@ impl VelvaDesktopApp {
                 VelvaAppEvent::LanHostStarted(srv) => {
                     self.status =
                         format!("QR & Host Wi-Fi activo ({}) | PIN {}", srv.addr, srv.pin);
+                    self.lan_port_input = srv.port.to_string();
                     self.lan_server = Some(srv);
+                    self.push_playback_state();
                 }
                 VelvaAppEvent::LanSynced(merged) => {
                     self.sync_error.clear();
                     self.snapshot = merged;
-                    self.favorite_ids =
-                        self.snapshot.favorites.iter().map(|t| t.id.clone()).collect();
+                    self.favorite_ids = self
+                        .snapshot
+                        .favorites
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
                     self.last_sync_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
                     self.status = "Sincronización Wi-Fi completada".to_string();
                     self.sync_shared_snapshot();
@@ -1709,16 +2517,62 @@ impl VelvaDesktopApp {
                         self.session = Some(sess);
                     }
                     self.snapshot = payload.snapshot;
-                    self.favorite_ids =
-                        self.snapshot.favorites.iter().map(|t| t.id.clone()).collect();
+                    self.favorite_ids = self
+                        .snapshot
+                        .favorites
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
                     self.last_sync_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
                     self.config.onboarding_seen = true;
                     self.config.save();
+                    if let Some(peer_ip) = payload.peer_ip.as_deref() {
+                        if self.lan_peer_input.trim().is_empty() {
+                            let port = self
+                                .lan_server
+                                .as_ref()
+                                .map(|server| server.port)
+                                .unwrap_or(7474);
+                            self.lan_peer_input = format!("{peer_ip}:{port}");
+                        }
+                    }
+                    self.remote_playback = payload.playback_state.or_else(|| {
+                        let track_json = self
+                            .audio
+                            .current_track()
+                            .and_then(|track| serde_json::to_string(&track).ok());
+                        Some(VelvaPlaybackState {
+                            user_id: self
+                                .session
+                                .as_ref()
+                                .map(|session| session.user_id.clone())
+                                .unwrap_or_default(),
+                            device_id: "velva-harmonyos-lan".to_string(),
+                            device_name: "Velva HarmonyOS".to_string(),
+                            track_json,
+                            position_ms: self.audio.position_ms(),
+                            is_playing: false,
+                            speed: self.audio.speed(),
+                            queue: self.queue.clone(),
+                            queue_index: self.queue_index,
+                            target_device_id: None,
+                            updated_at: Utc::now(),
+                        })
+                    });
+                    self.remote_playback_track = self
+                        .remote_playback
+                        .as_ref()
+                        .and_then(|state| state.track_json.as_deref())
+                        .and_then(|json| serde_json::from_str::<VelvaTrack>(json).ok());
                     self.sync_modal_open = false;
                     self.status = "¡Celular vinculado por QR con éxito!".to_string();
                     self.sync_shared_snapshot();
                     self.rebuild_wave_cache();
                     self.refresh_recommendations();
+                    self.push_playback_state();
+                    if self.session.is_some() {
+                        self.poll_playback_state();
+                    }
                 }
                 VelvaAppEvent::ExternalImportProgress(cur, tot) => {
                     self.external_import_progress = Some((cur, tot));
@@ -1770,8 +2624,12 @@ impl VelvaDesktopApp {
                 VelvaAppEvent::ArchiveImported(arch) => {
                     self.sync_error.clear();
                     self.snapshot = VelvaSnapshot::merge(self.snapshot.clone(), arch.snapshot);
-                    self.favorite_ids =
-                        self.snapshot.favorites.iter().map(|t| t.id.clone()).collect();
+                    self.favorite_ids = self
+                        .snapshot
+                        .favorites
+                        .iter()
+                        .map(|t| t.id.clone())
+                        .collect();
                     self.last_sync_at = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
                     self.status = format!("Importado .velva desde {}", arch.device_name);
                     self.sync_shared_snapshot();
@@ -1779,40 +2637,68 @@ impl VelvaDesktopApp {
                 }
                 VelvaAppEvent::RemotePlaybackPulled(maybe_state, direct) => {
                     if let Some(state) = maybe_state {
-                        if state.target_device_id.as_deref()
-                            == Some(self.config.device_id.as_str())
-                            || (direct && state.target_device_id.is_none())
-                        {
+                        let target = state.target_device_id.as_deref();
+                        let is_direct_transfer = direct
+                            || target == Some(self.config.device_id.as_str())
+                            || target == Some("velva-desktop")
+                            || target
+                                .map(|target| {
+                                    target.starts_with("lan_") || target.contains("desktop")
+                                })
+                                .unwrap_or(false);
+                        if is_direct_transfer {
                             self.resume_remote_playback(&state);
                             self.remote_playback = None;
+                            self.remote_playback_track = None;
                             continue;
                         }
-                        if state.device_id != self.config.device_id && state.is_playing {
-                            let is_newer = match self.last_local_push_at {
-                                Some(local_ts) => state.updated_at > local_ts,
-                                None => true,
-                            };
-                            let local_playing = self.audio.status() == VelvaPlaybackStatus::Playing;
-                            if local_playing && is_newer {
-                                self.audio.pause();
-                                let dev_name = if state.device_name.trim().is_empty() {
-                                    "Velva HarmonyOS".to_string()
-                                } else {
-                                    state.device_name.clone()
+                        if !state.is_playing
+                            && self
+                                .last_remote_transfer_at
+                                .is_some_and(|at| at.elapsed() < Duration::from_secs(4))
+                        {
+                            continue;
+                        }
+                        let recent = Utc::now()
+                            .signed_duration_since(state.updated_at)
+                            .num_milliseconds()
+                            .abs()
+                            <= 20_000;
+                        if state.device_id != self.config.device_id {
+                            if state.is_playing && recent {
+                                let is_newer = match self.last_local_push_at {
+                                    Some(local_ts) => state.updated_at > local_ts,
+                                    None => true,
                                 };
-                                self.status = format!("Reproduciendo en {dev_name}");
-                                self.remote_playback = Some(state);
-                            } else if !local_playing {
-                                self.remote_playback = Some(state);
-                            }
-                        } else if state.device_id != self.config.device_id && !state.is_playing {
-                            if let Some(ref cur) = self.remote_playback {
-                                if cur.device_id == state.device_id {
-                                    self.remote_playback = None;
+                                let local_playing =
+                                    self.audio.status() == VelvaPlaybackStatus::Playing;
+                                if local_playing && is_newer {
+                                    self.audio.pause();
+                                    let dev_name = if state.device_name.trim().is_empty() {
+                                        "Velva HarmonyOS".to_string()
+                                    } else {
+                                        state.device_name.clone()
+                                    };
+                                    self.status = format!("Reproduciendo en {dev_name}");
                                 }
                             }
+                            self.remote_playback_track = state
+                                .track_json
+                                .as_deref()
+                                .and_then(|json| serde_json::from_str::<VelvaTrack>(json).ok());
+                            self.remote_playback = Some(state);
                         }
                     }
+                }
+            }
+        }
+        if let Some(server) = &self.lan_server {
+            if let Ok(mut pending) = server.pending_playback.try_lock() {
+                if let Some(state) = pending.take() {
+                    let direct = state.target_device_id.as_deref() == Some("velva-desktop");
+                    let _ = self
+                        .tx
+                        .send(VelvaAppEvent::RemotePlaybackPulled(Some(state), direct));
                 }
             }
         }
@@ -1866,6 +2752,9 @@ impl VelvaDesktopApp {
                 PlayerAction::OpenFullscreen => self.player_ui.fullscreen_open = true,
                 PlayerAction::CloseFullscreen => self.player_ui.fullscreen_open = false,
                 PlayerAction::OpenArtist(name, bid) => self.open_artist(name, bid),
+                PlayerAction::EditTrackMix(from, to) => {
+                    self.open_track_mix_editor(&from, &to);
+                }
                 PlayerAction::PlayQueueIndex(idx) => {
                     if let Some(t) = self.queue.get(idx).cloned() {
                         self.queue_index = idx;
@@ -1907,7 +2796,7 @@ impl VelvaDesktopApp {
                 PlayerAction::TransferPlaybackToDevice {
                     target_device_id,
                     target_device_name,
-                    target_peer,
+                    target_peer: _target_peer,
                 } => {
                     let cur_track = self.audio.current_track();
                     let cur_spd = self.audio.speed();
@@ -1933,40 +2822,45 @@ impl VelvaDesktopApp {
                     self.last_local_push_at = Some(now);
                     self.last_local_position_ms = cur_pos;
                     let state = VelvaPlaybackState {
-                        user_id: self.session.as_ref().map(|session| session.user_id.clone()).unwrap_or_default(),
+                        user_id: self
+                            .session
+                            .as_ref()
+                            .map(|session| session.user_id.clone())
+                            .unwrap_or_default(),
                         device_id: if target_device_id.is_empty() {
                             self.config.device_id.clone()
                         } else {
                             target_device_id.clone()
                         },
                         device_name: target_device_name,
-                        track_json: cur_track.as_ref().and_then(|t| serde_json::to_string(t).ok()),
+                        track_json: cur_track
+                            .as_ref()
+                            .and_then(|t| serde_json::to_string(t).ok()),
                         position_ms: cur_pos,
                         is_playing: true,
                         speed: cur_spd,
                         queue: self.queue.clone(),
                         queue_index: self.queue_index,
-                        target_device_id: (!target_device_id.is_empty()).then_some(target_device_id),
+                        target_device_id: Some(if target_device_id.is_empty() {
+                            "velva-harmony-lan".to_string()
+                        } else {
+                            target_device_id
+                        }),
                         updated_at: now,
                     };
-                    let client = self.supabase.clone();
-                    let session = self.session.clone();
-                    let peer = target_peer.filter(|peer| !peer.trim().is_empty());
-                    let pin = self.lan_pin_input.clone();
-                    self.rt.spawn(async move {
-                        let delivered = if let Some(peer) = peer {
-                            VelvaLanSyncServer::push_playback_to_peer(&peer, &pin, &state)
-                                .await
-                                .is_ok()
-                        } else {
-                            false
-                        };
-                        if !delivered {
-                            if let Some(session) = session {
-                                let _ = client.push_playback_state(&session, &state).await;
-                            }
-                        }
-                    });
+                    if let Some(server) = &self.lan_server {
+                        let local_playback = Arc::clone(&server.local_playback);
+                        let local_state = state.clone();
+                        self.rt.spawn(async move {
+                            *local_playback.lock().await = Some(local_state);
+                        });
+                    }
+                    if let Some(session) = self.session.clone() {
+                        let client = self.supabase.clone();
+                        self.rt.spawn(async move {
+                            let _ = client.push_playback_state(&session, &state).await;
+                        });
+                    }
                 }
             }
         }
@@ -1979,9 +2873,7 @@ impl VelvaDesktopApp {
         for act in deferred {
             match act {
                 DeferredAction::PlayTrackInList(t, list) => self.play_track_in_context(t, list),
-                DeferredAction::PlayFromSearchAutoplay(t) => {
-                    self.play_from_search_with_autoplay(t)
-                }
+                DeferredAction::PlayFromSearchAutoplay(t) => self.play_from_search_with_autoplay(t),
                 DeferredAction::StartRadio(t) => self.start_radio(t),
                 DeferredAction::ToggleLike(t) => self.toggle_like(&t),
                 DeferredAction::OpenArtist(name, bid) => self.open_artist(name, bid),
@@ -2005,11 +2897,20 @@ impl VelvaDesktopApp {
         from_search: bool,
         deferred: &mut Vec<DeferredAction>,
     ) {
+        let (base_row_rect, row_resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::click());
+        if !ui.is_rect_visible(base_row_rect) {
+            ui.add_space(3.0);
+            return;
+        }
         let is_liked = self.favorite_ids.contains(&track.id);
         let is_current = current_track_id == Some(track.id.as_str());
+        let is_minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
 
         let row_id = ui.make_persistent_id(("velva_row_hover", &track.id, index));
-        let was_hovered = ui.ctx().data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
+        let was_hovered = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
         let hover_t = ui.ctx().animate_bool_with_time(
             row_id.with("anim"),
             was_hovered,
@@ -2021,8 +2922,8 @@ impl VelvaDesktopApp {
                 let delay = (index.unwrap_or(0).min(24) as f32) * 0.018;
                 let elapsed = (loaded_at.elapsed().as_secs_f32() - delay).max(0.0);
                 let prog = (elapsed / 0.24).clamp(0.0, 1.0);
-                if prog < 1.0 {
-                    ui.ctx().request_repaint();
+                if prog < 1.0 && !is_minimized {
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
                 }
                 let eased = ease_out_cubic_bezier(prog);
                 ((1.0 - eased) * 12.0, 0.15 + 0.85 * eased)
@@ -2033,10 +2934,6 @@ impl VelvaDesktopApp {
             (0.0, 1.0)
         };
 
-        let (base_row_rect, row_resp) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 58.0),
-            Sense::click(),
-        );
         let row_rect = base_row_rect.translate(Vec2::new(0.0, stagger_dy));
         ui.set_opacity(ui.opacity() * stagger_alpha);
         let is_hovered = ui.rect_contains_pointer(row_rect);
@@ -2044,46 +2941,28 @@ impl VelvaDesktopApp {
         if is_current {
             let dom = self.media.ambient.blended_color(self.power_saver);
             let accent_col = VelvaTheme::vibrant_accent_color(dom);
-            let bass = if self.power_saver { 0.0 } else { self.spectrum.0 };
-            if !self.power_saver {
-                crate::theme::paint_feathered_rounded_rect(
-                    ui.painter(),
-                    row_rect,
-                    VelvaTheme::RADIUS_ROW,
-                    16.0 + bass * 8.0,
-                    accent_col,
-                    0.34 + bass * 0.35,
-                );
-            }
-            let tl = Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), (38.0 + bass * 22.0) as u8);
-            let bl = Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), (26.0 + bass * 18.0) as u8);
-            let tr = Color32::from_rgba_unmultiplied(14, 18, 28, 24);
-            let br = Color32::from_rgba_unmultiplied(12, 15, 24, 18);
-            crate::theme::paint_rounded_gradient_rect(
-                ui.painter(),
+            ui.painter().rect_filled(
                 row_rect,
-                VelvaTheme::RADIUS_ROW,
-                tl,
-                tr,
-                br,
-                bl,
+                rad,
+                Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 22),
             );
             ui.painter().rect_stroke(
                 row_rect,
                 rad,
                 Stroke::new(
-                    1.0 + bass * 0.35,
+                    1.0_f32,
                     Color32::from_rgba_unmultiplied(
                         accent_col.r(),
                         accent_col.g(),
                         accent_col.b(),
-                        (96.0 + bass * 68.0) as u8,
+                        75,
                     ),
                 ),
                 egui::StrokeKind::Inside,
             );
         } else if hover_t > 0.01 {
-            let bg = crate::media::lerp_color(Color32::TRANSPARENT, VelvaTheme::FILL_HOVER, hover_t);
+            let bg =
+                crate::media::lerp_color(Color32::TRANSPARENT, VelvaTheme::FILL_HOVER, hover_t);
             ui.painter().rect_filled(row_rect, rad, bg);
             ui.painter().rect_stroke(
                 row_rect,
@@ -2102,12 +2981,12 @@ impl VelvaDesktopApp {
                 ui.horizontal(|ui| {
                     if let Some(idx) = index {
                         let (idx_r, _) =
-                            ui.allocate_exact_size(Vec2::new(26.0, 44.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(26.0, 50.0), Sense::hover());
                         ui.painter().text(
                             idx_r.center(),
                             egui::Align2::CENTER_CENTER,
                             format!("{}", idx + 1),
-                            FontId::proportional(13.0),
+                            FontId::proportional(14.0),
                             Color32::from_rgb(0x71, 0x71, 0x7A),
                         );
                     }
@@ -2116,7 +2995,7 @@ impl VelvaDesktopApp {
                         .best_cover_url()
                         .and_then(|u| self.media.get_thumb(&self.rt, u));
                     let (cov_r, cov_resp) =
-                        ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::splat(50.0), Sense::click());
                     let overlay = if is_current {
                         Some(cur_status == VelvaPlaybackStatus::Playing)
                     } else if cov_resp.hovered() || is_hovered {
@@ -2127,7 +3006,7 @@ impl VelvaDesktopApp {
                     VelvaTheme::paint_cover_art(
                         ui,
                         cov_r,
-                        10.0,
+                        11.0,
                         cover_tex.as_ref(),
                         false,
                         overlay,
@@ -2139,14 +3018,14 @@ impl VelvaDesktopApp {
 
                     ui.add_space(12.0);
 
-                    let right_reserved = 120.0;
+                    let right_reserved = 142.0;
                     let text_w = (ui.available_width() - right_reserved).max(120.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(text_w);
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             let mut title_rt = RichText::new(&track.title)
-                                .size(14.5)
+                                .size(16.0)
                                 .color(VelvaTheme::TEXT_PRIMARY);
                             if is_current {
                                 title_rt = title_rt.strong();
@@ -2173,7 +3052,7 @@ impl VelvaDesktopApp {
                             let artist_resp = ui.add(
                                 egui::Label::new(
                                     RichText::new(artist_name)
-                                        .size(12.5)
+                                        .size(13.8)
                                         .color(Color32::from_rgb(0xA1, 0xA1, 0xAA)),
                                 )
                                 .sense(Sense::click()),
@@ -2184,10 +3063,8 @@ impl VelvaDesktopApp {
                                         .clone()
                                         .or_else(|| (!a.id.is_empty()).then(|| a.id.clone()))
                                 });
-                                deferred.push(DeferredAction::OpenArtist(
-                                    artist_name.to_string(),
-                                    bid,
-                                ));
+                                deferred
+                                    .push(DeferredAction::OpenArtist(artist_name.to_string(), bid));
                                 action_consumed = true;
                             }
                             if track.duration_ms > 0 {
@@ -2196,7 +3073,7 @@ impl VelvaDesktopApp {
                                         "  ·  {}",
                                         format_duration(track.duration_ms)
                                     ))
-                                    .size(12.0)
+                                    .size(13.2)
                                     .color(Color32::from_rgb(0x71, 0x71, 0x7A)),
                                 );
                             }
@@ -2205,18 +3082,18 @@ impl VelvaDesktopApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (more_r, more_resp) =
-                            ui.allocate_exact_size(Vec2::new(30.0, 32.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
                         if more_resp.hovered() {
                             ui.painter().circle_filled(
                                 more_r.center(),
-                                14.0,
+                                17.5,
                                 VelvaTheme::FILL_HOVER,
                             );
                         }
                         paint_icon(
                             ui.painter(),
                             more_r.center(),
-                            14.0,
+                            18.5,
                             VelvaIcon::More,
                             if more_resp.hovered() {
                                 VelvaTheme::TEXT_PRIMARY
@@ -2224,28 +3101,26 @@ impl VelvaDesktopApp {
                                 VelvaTheme::TEXT_MUTED
                             },
                         );
-                        if more_resp
-                            .on_hover_text("Opciones de pista")
-                            .clicked()
-                        {
+                        if more_resp.on_hover_text("Opciones de pista").clicked() {
                             self.playlist_picker_track = Some(track.clone());
-                            self.playlist_picker_anchor = Pos2::new(more_r.right(), more_r.bottom());
+                            self.playlist_picker_anchor =
+                                Pos2::new(more_r.right(), more_r.bottom());
                             self.playlist_picker_opened = Some(Instant::now());
                             action_consumed = true;
                         }
                         let (rad_r, rad_resp) =
-                            ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
                         if rad_resp.hovered() {
                             ui.painter().circle_filled(
                                 rad_r.center(),
-                                14.0,
+                                17.5,
                                 VelvaTheme::FILL_HOVER,
                             );
                         }
                         paint_icon(
                             ui.painter(),
                             rad_r.center(),
-                            14.0,
+                            18.5,
                             VelvaIcon::Radio,
                             if rad_resp.hovered() {
                                 VelvaTheme::TEXT_PRIMARY
@@ -2253,17 +3128,23 @@ impl VelvaDesktopApp {
                                 VelvaTheme::TEXT_MUTED
                             },
                         );
-                        if rad_resp.on_hover_text("Ir a radio de esta canción").clicked() {
+                        if rad_resp
+                            .on_hover_text("Ir a radio de esta canción")
+                            .clicked()
+                        {
                             deferred.push(DeferredAction::StartRadio(track.clone()));
                             action_consumed = true;
                         }
 
                         let bounce_scale = if !self.power_saver {
                             if let Some(until) = self.heart_bounces.get(&track.id).copied() {
-                                let rem =
-                                    until.saturating_duration_since(Instant::now()).as_secs_f32();
+                                let rem = until
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs_f32();
                                 if rem > 0.0 {
-                                    ui.ctx().request_repaint();
+                                    if !is_minimized {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                                    }
                                     1.0 + 0.28 * (rem / 0.16).sin().abs()
                                 } else {
                                     self.heart_bounces.remove(&track.id);
@@ -2282,15 +3163,15 @@ impl VelvaDesktopApp {
                             VelvaTheme::TEXT_MUTED
                         };
                         let (h_r, h_resp) =
-                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                       if h_resp.hovered() {
+                            ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+                        if h_resp.hovered() {
                             ui.painter()
-                                .circle_filled(h_r.center(), 14.5, VelvaTheme::FILL_HOVER);
+                                .circle_filled(h_r.center(), 17.5, VelvaTheme::FILL_HOVER);
                         }
                         paint_icon(
                             ui.painter(),
                             h_r.center(),
-                            15.5 * bounce_scale,
+                            20.0 * bounce_scale,
                             VelvaIcon::Heart(is_liked),
                             heart_color,
                         );
@@ -2307,8 +3188,7 @@ impl VelvaDesktopApp {
             },
         );
 
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(row_id, is_hovered));
+        ui.ctx().data_mut(|d| d.insert_temp(row_id, is_hovered));
         if cov_clicked || (row_resp.clicked() && !action_consumed) {
             if from_search {
                 deferred.push(DeferredAction::PlayFromSearchAutoplay(track.clone()));
@@ -2411,14 +3291,7 @@ impl VelvaDesktopApp {
                     let tex = sample_urls
                         .get(i)
                         .and_then(|u| self.media.get_thumb(&self.rt, u));
-                    VelvaTheme::paint_cover_art(
-                        ui,
-                        c_rect,
-                        14.0,
-                        tex.as_ref(),
-                        true,
-                        None,
-                    );
+                    VelvaTheme::paint_cover_art(ui, c_rect, 14.0, tex.as_ref(), true, None);
                 }
             }
 
@@ -2507,8 +3380,7 @@ impl VelvaDesktopApp {
         ui.add_space(26.0);
 
         // 2. Sección "Your Mixes" con ambos textos anclados exactamente a la misma línea base inferior
-        let (ym_rect, _) =
-            ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
+        let (ym_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
         let g_ym = ui.painter().layout_no_wrap(
             "Your Mixes".to_string(),
             VelvaTheme::bold_font_id(21.0),
@@ -2554,7 +3426,9 @@ impl VelvaDesktopApp {
                         let card_rect = base_rect.translate(Vec2::new(0.0, -3.5 * hover_t));
                         if hover_t > 0.01 && !self.power_saver {
                             ui.painter().rect_filled(
-                                card_rect.expand(3.0).translate(Vec2::new(0.0, 6.0 * hover_t)),
+                                card_rect
+                                    .expand(3.0)
+                                    .translate(Vec2::new(0.0, 6.0 * hover_t)),
                                 CornerRadius::same(18),
                                 Color32::from_rgba_unmultiplied(0, 0, 0, (48.0 * hover_t) as u8),
                             );
@@ -2602,7 +3476,8 @@ impl VelvaDesktopApp {
 
                         // Botón circular Play arriba a la derecha si está activa o en hover
                         if active || resp.hovered() {
-                            let play_c = Pos2::new(card_rect.right() - 22.0, card_rect.top() + 21.0);
+                            let play_c =
+                                Pos2::new(card_rect.right() - 22.0, card_rect.top() + 21.0);
                             ui.painter().circle_filled(
                                 play_c,
                                 12.0,
@@ -2662,12 +3537,8 @@ impl VelvaDesktopApp {
 
         // 4. Sección "Listening right now" con icono Flame + chip + contenedor dark-glass
         let mix_def = &HOME_MIXES[(self.selected_mix as usize).saturating_sub(1).min(4)];
-        let mix_tracks: Vec<VelvaTrack> = self
-            .active_mix_slice()
-            .iter()
-            .take(12)
-            .cloned()
-            .collect();
+        let mix_tracks: Vec<VelvaTrack> =
+            self.active_mix_slice().iter().take(12).cloned().collect();
 
         ui.horizontal(|ui| {
             let (fl_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
@@ -2839,10 +3710,13 @@ impl VelvaDesktopApp {
         ui.horizontal(|ui| {
             let title_resp = ui.add(
                 egui::Label::new(
-                    RichText::new(format!("Porque escuchaste a {}", bundle.because_artist_name))
-                        .size(20.0)
-                        .strong()
-                        .color(VelvaTheme::TEXT_PRIMARY),
+                    RichText::new(format!(
+                        "Porque escuchaste a {}",
+                        bundle.because_artist_name
+                    ))
+                    .size(20.0)
+                    .strong()
+                    .color(VelvaTheme::TEXT_PRIMARY),
                 )
                 .sense(Sense::click()),
             );
@@ -2935,15 +3809,16 @@ impl VelvaDesktopApp {
             );
             let border_col = crate::media::lerp_color(
                 VelvaTheme::white_alpha(36),
-                Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 145),
+                Color32::from_rgba_unmultiplied(
+                    accent_col.r(),
+                    accent_col.g(),
+                    accent_col.b(),
+                    145,
+                ),
                 focus_t,
             );
-            let fill_col = Color32::from_rgba_unmultiplied(
-                12,
-                14,
-                22,
-                (175.0 + focus_t * 40.0) as u8,
-            );
+            let fill_col =
+                Color32::from_rgba_unmultiplied(12, 14, 22, (175.0 + focus_t * 40.0) as u8);
             let mut is_focused = false;
             let mut enter = false;
 
@@ -3047,10 +3922,14 @@ impl VelvaDesktopApp {
                             let (art_dy, art_alpha) = if !self.power_saver {
                                 if let Some(loaded_at) = self.search_loaded_at {
                                     let delay = (art_idx as f32) * 0.018;
-                                    let elapsed = (loaded_at.elapsed().as_secs_f32() - delay).max(0.0);
+                                    let elapsed =
+                                        (loaded_at.elapsed().as_secs_f32() - delay).max(0.0);
                                     let prog = (elapsed / 0.24).clamp(0.0, 1.0);
                                     if prog < 1.0 {
-                                        ui.ctx().request_repaint();
+                                        if !ui.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                                            ui.ctx()
+                                                .request_repaint_after(Duration::from_millis(16));
+                                        }
                                     }
                                     let eased = ease_out_cubic_bezier(prog);
                                     ((1.0 - eased) * 12.0, 0.15 + 0.85 * eased)
@@ -3068,8 +3947,8 @@ impl VelvaDesktopApp {
                                     ui.set_width(94.0);
                                     ui.set_opacity(art_alpha);
                                     ui.vertical_centered(|ui| {
-                                        let (base_r, _) =
-                                            ui.allocate_exact_size(Vec2::splat(76.0), Sense::hover());
+                                        let (base_r, _) = ui
+                                            .allocate_exact_size(Vec2::splat(76.0), Sense::hover());
                                         let r = base_r.translate(Vec2::new(0.0, art_dy));
                                         VelvaTheme::paint_cover_art(
                                             ui,
@@ -3219,18 +4098,22 @@ impl VelvaDesktopApp {
             ui.spacing_mut().item_spacing.x = card_gap;
             for (sec, icon, title, subtitle, badge_bg, badge_fg) in cards_meta {
                 let active = self.library_section == sec;
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(card_w, 80.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 80.0), Sense::click());
+                let accent_col = VelvaTheme::vibrant_accent_color(
+                    self.media.ambient.blended_color(self.power_saver),
+                );
                 let fill = if active {
-                    VelvaTheme::GLASS_HERO
+                    Color32::from_rgba_unmultiplied(
+                        accent_col.r(),
+                        accent_col.g(),
+                        accent_col.b(),
+                        20,
+                    )
                 } else if resp.hovered() {
                     VelvaTheme::FILL_HOVER
                 } else {
                     VelvaTheme::GLASS_SURFACE
                 };
-                let accent_col = VelvaTheme::vibrant_accent_color(
-                    self.media.ambient.blended_color(self.power_saver),
-                );
                 if active && !self.power_saver {
                     crate::theme::paint_feathered_rounded_rect(
                         ui.painter(),
@@ -3242,7 +4125,15 @@ impl VelvaDesktopApp {
                     );
                 }
                 let stroke = if active {
-                    Stroke::new(1.4_f32, accent_col)
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            accent_col.r(),
+                            accent_col.g(),
+                            accent_col.b(),
+                            65,
+                        ),
+                    )
                 } else {
                     Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER)
                 };
@@ -3389,19 +4280,40 @@ impl VelvaDesktopApp {
 
                 let playlists = self.snapshot.playlists.clone();
                 if playlists.is_empty() {
-                    ui.label(RichText::new("No hay playlists creadas todavía.").color(VelvaTheme::TEXT_MUTED));
+                    ui.label(
+                        RichText::new("No hay playlists creadas todavía.")
+                            .color(VelvaTheme::TEXT_MUTED),
+                    );
                 } else {
+                    let mut track_indices = std::collections::HashMap::new();
+                    for (source, tracks) in [
+                        (0_u8, &self.snapshot.favorites),
+                        (1_u8, &self.trending),
+                        (2_u8, &self.search_results),
+                        (3_u8, &self.local_tracks),
+                    ] {
+                        for (index, track) in tracks.iter().enumerate() {
+                            track_indices
+                                .entry(track.id.clone())
+                                .or_insert((source, index));
+                        }
+                    }
                     let avail_w = ui.available_width();
                     let cols = ((avail_w / 195.0).floor() as usize).clamp(2, 5);
                     let gap = 14.0_f32;
-                    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).clamp(155.0, 240.0);
+                    let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                        .clamp(155.0, 240.0);
                     let card_h = card_w + 54.0;
 
                     for chunk in playlists.chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for pl in chunk {
-                                let (card_rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                let (card_rect, resp) = ui
+                                    .allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                if !ui.is_rect_visible(card_rect) {
+                                    continue;
+                                }
                                 let hov = resp.hovered();
                                 let hov_t = ui.ctx().animate_bool_with_time(
                                     ui.make_persistent_id(("velva_pl_card_hov", &pl.id)),
@@ -3410,68 +4322,135 @@ impl VelvaDesktopApp {
                                 );
                                 let lifted_rect = card_rect.translate(Vec2::new(0.0, -3.5 * hov_t));
                                 if hov_t > 0.01 && !self.power_saver {
-                                    crate::theme::paint_feathered_rounded_rect(ui.painter(), lifted_rect, 16.0, 14.0, accent_col, 0.30 * hov_t);
+                                    crate::theme::paint_feathered_rounded_rect(
+                                        ui.painter(),
+                                        lifted_rect,
+                                        16.0,
+                                        14.0,
+                                        accent_col,
+                                        0.30 * hov_t,
+                                    );
                                 }
-                                ui.painter().rect_filled(lifted_rect, CornerRadius::same(16), if hov { VelvaTheme::FILL_HOVER } else { VelvaTheme::GLASS_SURFACE });
+                                ui.painter().rect_filled(
+                                    lifted_rect,
+                                    CornerRadius::same(16),
+                                    if hov {
+                                        VelvaTheme::FILL_HOVER
+                                    } else {
+                                        VelvaTheme::GLASS_SURFACE
+                                    },
+                                );
                                 ui.painter().rect_stroke(
                                     lifted_rect,
                                     CornerRadius::same(16),
-                                    Stroke::new(1.0_f32, if hov { accent_col } else { VelvaTheme::GLASS_BORDER }),
+                                    Stroke::new(
+                                        1.0_f32,
+                                        if hov {
+                                            accent_col
+                                        } else {
+                                            VelvaTheme::GLASS_BORDER
+                                        },
+                                    ),
                                     egui::StrokeKind::Inside,
                                 );
 
-                                let mut pl_tracks: Vec<VelvaTrack> = Vec::new();
                                 let mut cover_urls: Vec<String> = Vec::new();
                                 let mut total_dur_ms = 0u64;
                                 for tid in &pl.track_ids {
-                                    if let Some(found) = self
-                                        .snapshot
-                                        .favorites
-                                        .iter()
-                                        .chain(self.trending.iter())
-                                        .chain(self.search_results.iter())
-                                        .chain(self.local_tracks.iter())
-                                        .find(|x| &x.id == tid)
-                                    {
+                                    if let Some((source, index)) = track_indices.get(tid) {
+                                        let found = match source {
+                                            0 => self.snapshot.favorites.get(*index),
+                                            1 => self.trending.get(*index),
+                                            2 => self.search_results.get(*index),
+                                            _ => self.local_tracks.get(*index),
+                                        };
+                                        let Some(found) = found else { continue };
                                         total_dur_ms += found.duration_ms;
                                         if let Some(u) = found.best_cover_url() {
-                                            if cover_urls.len() < 4 && !cover_urls.contains(&u.to_string()) {
+                                            if cover_urls.len() < 4
+                                                && !cover_urls.contains(&u.to_string())
+                                            {
                                                 cover_urls.push(u.to_string());
                                             }
                                         }
-                                        pl_tracks.push(found.clone());
                                     }
                                 }
                                 if cover_urls.is_empty() && !pl.cover_uri.is_empty() {
                                     cover_urls.push(pl.cover_uri.clone());
                                 }
 
-                                let art_box = Rect::from_min_size(lifted_rect.min + Vec2::splat(10.0), Vec2::splat(card_w - 20.0));
+                                let art_box = Rect::from_min_size(
+                                    lifted_rect.min + Vec2::splat(10.0),
+                                    Vec2::splat(card_w - 20.0),
+                                );
                                 if cover_urls.len() >= 4 {
                                     let half = (art_box.width() - 4.0) * 0.5;
                                     let quads = [
                                         Rect::from_min_size(art_box.min, Vec2::splat(half)),
-                                        Rect::from_min_size(Pos2::new(art_box.left() + half + 4.0, art_box.top()), Vec2::splat(half)),
-                                        Rect::from_min_size(Pos2::new(art_box.left(), art_box.top() + half + 4.0), Vec2::splat(half)),
-                                        Rect::from_min_size(Pos2::new(art_box.left() + half + 4.0, art_box.top() + half + 4.0), Vec2::splat(half)),
+                                        Rect::from_min_size(
+                                            Pos2::new(art_box.left() + half + 4.0, art_box.top()),
+                                            Vec2::splat(half),
+                                        ),
+                                        Rect::from_min_size(
+                                            Pos2::new(art_box.left(), art_box.top() + half + 4.0),
+                                            Vec2::splat(half),
+                                        ),
+                                        Rect::from_min_size(
+                                            Pos2::new(
+                                                art_box.left() + half + 4.0,
+                                                art_box.top() + half + 4.0,
+                                            ),
+                                            Vec2::splat(half),
+                                        ),
                                     ];
                                     for (q_i, q_rect) in quads.iter().enumerate() {
                                         let tex = self.media.get_thumb(&self.rt, &cover_urls[q_i]);
-                                        VelvaTheme::paint_cover_art(ui, *q_rect, 8.0, tex.as_ref(), false, None);
+                                        VelvaTheme::paint_cover_art(
+                                            ui,
+                                            *q_rect,
+                                            8.0,
+                                            tex.as_ref(),
+                                            false,
+                                            None,
+                                        );
                                     }
                                 } else {
-                                    let tex = cover_urls.first().and_then(|u| self.media.get_thumb(&self.rt, u));
-                                    VelvaTheme::paint_cover_art(ui, art_box, 12.0, tex.as_ref(), false, None);
+                                    let tex = cover_urls
+                                        .first()
+                                        .and_then(|u| self.media.get_thumb(&self.rt, u));
+                                    VelvaTheme::paint_cover_art(
+                                        ui,
+                                        art_box,
+                                        12.0,
+                                        tex.as_ref(),
+                                        false,
+                                        None,
+                                    );
                                 }
 
-                                let play_center = Pos2::new(art_box.right() - 20.0, art_box.bottom() - 20.0);
-                                let play_rect = Rect::from_center_size(play_center, Vec2::splat(34.0));
+                                let play_center =
+                                    Pos2::new(art_box.right() - 20.0, art_box.bottom() - 20.0);
+                                let play_rect =
+                                    Rect::from_center_size(play_center, Vec2::splat(34.0));
                                 let play_clicked = hov
                                     && resp.clicked()
-                                    && ui.input(|i| i.pointer.interact_pos()).map(|p| play_rect.contains(p)).unwrap_or(false);
+                                    && ui
+                                        .input(|i| i.pointer.interact_pos())
+                                        .map(|p| play_rect.contains(p))
+                                        .unwrap_or(false);
                                 if hov_t > 0.05 {
-                                    ui.painter().circle_filled(play_center, 17.0 * hov_t, accent_col);
-                                    paint_icon(ui.painter(), play_center + Vec2::new(1.0, 0.0), 13.5 * hov_t, VelvaIcon::Play, Color32::BLACK);
+                                    ui.painter().circle_filled(
+                                        play_center,
+                                        17.0 * hov_t,
+                                        accent_col,
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        play_center + Vec2::new(1.0, 0.0),
+                                        13.5 * hov_t,
+                                        VelvaIcon::Play,
+                                        Color32::BLACK,
+                                    );
                                 }
 
                                 let tp = ui.painter().with_clip_rect(lifted_rect.shrink(10.0));
@@ -3496,8 +4475,27 @@ impl VelvaDesktopApp {
                                     VelvaTheme::TEXT_SECONDARY,
                                 );
 
-                                if play_clicked && !pl_tracks.is_empty() {
-                                    deferred.push(DeferredAction::PlayTrackInList(pl_tracks[0].clone(), pl_tracks));
+                                if play_clicked {
+                                    let pl_tracks = pl
+                                        .track_ids
+                                        .iter()
+                                        .filter_map(|track_id| {
+                                            let (source, index) = track_indices.get(track_id)?;
+                                            match source {
+                                                0 => self.snapshot.favorites.get(*index),
+                                                1 => self.trending.get(*index),
+                                                2 => self.search_results.get(*index),
+                                                _ => self.local_tracks.get(*index),
+                                            }
+                                            .cloned()
+                                        })
+                                        .collect::<Vec<_>>();
+                                    if let Some(first) = pl_tracks.first() {
+                                        deferred.push(DeferredAction::PlayTrackInList(
+                                            first.clone(),
+                                            pl_tracks,
+                                        ));
+                                    }
                                 } else if resp.clicked() {
                                     deferred.push(DeferredAction::OpenUserPlaylist(pl.clone()));
                                 }
@@ -3557,11 +4555,23 @@ impl VelvaDesktopApp {
                 VelvaTheme::list_panel_frame().show(ui, |ui| {
                     if locals.is_empty() {
                         ui.add_space(10.0);
-                        ui.label(RichText::new("Sin pistas locales importadas.").color(VelvaTheme::TEXT_MUTED));
+                        ui.label(
+                            RichText::new("Sin pistas locales importadas.")
+                                .color(VelvaTheme::TEXT_MUTED),
+                        );
                         ui.add_space(10.0);
                     } else {
                         for (idx, t) in locals.iter().enumerate() {
-                            self.render_track_row(ui, t, Some(idx), &locals, cur_id, cur_status, false, deferred);
+                            self.render_track_row(
+                                ui,
+                                t,
+                                Some(idx),
+                                &locals,
+                                cur_id,
+                                cur_status,
+                                false,
+                                deferred,
+                            );
                         }
                     }
                 });
@@ -3643,7 +4653,10 @@ impl VelvaDesktopApp {
                                     // Píldora "Tu afinidad: XX%" idéntica a ArtistPage.ets
                                     egui::Frame::new()
                                         .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 140))
-                                        .stroke(Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER_STRONG))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            VelvaTheme::GLASS_BORDER_STRONG,
+                                        ))
                                         .corner_radius(CornerRadius::same(255))
                                         .inner_margin(egui::Margin::symmetric(12, 5))
                                         .show(ui, |ui| {
@@ -3773,10 +4786,8 @@ impl VelvaDesktopApp {
                                         .response
                                         .interact(Sense::click());
                                     if resp.clicked() {
-                                        let id = alb
-                                            .browse_id
-                                            .clone()
-                                            .unwrap_or_else(|| alb.id.clone());
+                                        let id =
+                                            alb.browse_id.clone().unwrap_or_else(|| alb.id.clone());
                                         deferred.push(DeferredAction::OpenRemotePlaylist(id));
                                     }
                                     ui.add_space(10.0);
@@ -3886,6 +4897,52 @@ impl VelvaDesktopApp {
                             false,
                             deferred,
                         );
+                        if let Some(next) = detail.tracks.get(idx + 1) {
+                            let saved_mix = self.snapshot.track_mixes.iter().find(|mix| {
+                                mix.from_track_id == t.id && mix.to_track_id == next.id
+                            });
+                            let label = saved_mix
+                                .map(|mix| {
+                                    format!("Mix · {:.0}s · {}", mix.overlap_secs, mix.eq_mode)
+                                })
+                                .unwrap_or_else(|| "Mix".to_string());
+                            let accent = VelvaTheme::vibrant_accent_color(
+                                self.media.ambient.blended_color(self.power_saver),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_space(44.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(VelvaTheme::TEXT_PRIMARY),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            20,
+                                        ))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(
+                                                accent.r(),
+                                                accent.g(),
+                                                accent.b(),
+                                                65,
+                                            ),
+                                        ))
+                                        .corner_radius(CornerRadius::same(12)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_track_mix_editor(t, next);
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
                     }
                 });
             }
@@ -3893,7 +4950,12 @@ impl VelvaDesktopApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Ajustes").size(25.0).strong().color(VelvaTheme::TEXT_PRIMARY));
+        ui.label(
+            RichText::new("Ajustes")
+                .size(25.0)
+                .strong()
+                .color(VelvaTheme::TEXT_PRIMARY),
+        );
         ui.add_space(14.0);
         let mut config_dirty = false;
         let mut appearance_dirty = false;
@@ -3901,9 +4963,7 @@ impl VelvaDesktopApp {
         let dom_col = self.media.ambient.blended_color(self.power_saver);
         let accent_col = VelvaTheme::vibrant_accent_color(dom_col);
         let time = ui.input(|i| i.time) as f32;
-        if !self.power_saver {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
-        }
+        if !self.power_saver {}
 
         // 1. Velva Cloud & QR Celular
         VelvaTheme::glass_frame().show(ui, |ui| {
@@ -3938,7 +4998,12 @@ impl VelvaDesktopApp {
         // 2. 5 Mini-tarjetas Previsualizadoras Animadas en Tiempo Real para el Tema
         VelvaTheme::glass_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Tema Visual & Atmósfera en Vivo").size(16.0).strong().color(VelvaTheme::TEXT_PRIMARY));
+            ui.label(
+                RichText::new("Tema Visual & Atmósfera en Vivo")
+                    .size(16.0)
+                    .strong()
+                    .color(VelvaTheme::TEXT_PRIMARY),
+            );
             ui.add_space(10.0);
 
             let avail_w = ui.available_width();
@@ -3950,37 +5015,67 @@ impl VelvaDesktopApp {
                 ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
                 for mode in AccentTintMode::ALL {
                     let active = self.config.accent_tint_mode == mode;
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                    let (r, resp) =
+                        ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
                     let p = ui.painter().with_clip_rect(r);
 
                     match mode {
                         AccentTintMode::Dynamic => {
-                            let c1 = Color32::from_rgba_unmultiplied(dom_col.r(), dom_col.g(), dom_col.b(), 175);
+                            let c1 = Color32::from_rgba_unmultiplied(
+                                dom_col.r(),
+                                dom_col.g(),
+                                dom_col.b(),
+                                175,
+                            );
                             let c2 = Color32::from_rgb(10, 12, 20);
                             crate::theme::paint_rounded_gradient_rect(&p, r, 14.0, c1, c2, c2, c1);
-                            let orb = Pos2::new(r.center().x + (time * 1.4).cos() * 18.0, r.center().y - 6.0 + (time * 1.8).sin() * 8.0);
+                            let orb = Pos2::new(
+                                r.center().x + (time * 1.4).cos() * 18.0,
+                                r.center().y - 6.0 + (time * 1.8).sin() * 8.0,
+                            );
                             crate::theme::paint_radial_glow(&p, orb, 44.0, accent_col, 0.40);
                         }
                         AccentTintMode::AutoSky => {
                             let top = Color32::from_rgb(0x0A, 0x22, 0x42);
                             let bot = Color32::from_rgb(0x1A, 0x46, 0x74);
-                            crate::theme::paint_rounded_gradient_rect(&p, r, 14.0, top, top, bot, bot);
+                            crate::theme::paint_rounded_gradient_rect(
+                                &p, r, 14.0, top, top, bot, bot,
+                            );
                             let sun = Pos2::new(r.right() - 22.0, r.top() + 18.0);
-                            crate::theme::paint_radial_glow(&p, sun, 28.0, Color32::from_rgb(255, 240, 200), 0.45);
+                            crate::theme::paint_radial_glow(
+                                &p,
+                                sun,
+                                28.0,
+                                Color32::from_rgb(255, 240, 200),
+                                0.45,
+                            );
                         }
                         AccentTintMode::StarryNight => {
                             let top = Color32::from_rgb(0x03, 0x05, 0x0C);
                             let bot = Color32::from_rgb(0x0A, 0x11, 0x28);
-                            crate::theme::paint_rounded_gradient_rect(&p, r, 14.0, top, top, bot, bot);
+                            crate::theme::paint_rounded_gradient_rect(
+                                &p, r, 14.0, top, top, bot, bot,
+                            );
                             for s in 0..14 {
-                                let sx = r.left() + 10.0 + ((s * 29) as f32 + time * 2.5).rem_euclid((card_w - 20.0).max(10.0));
+                                let sx = r.left()
+                                    + 10.0
+                                    + ((s * 29) as f32 + time * 2.5)
+                                        .rem_euclid((card_w - 20.0).max(10.0));
                                 let sy = r.top() + 8.0 + ((s * 17) % 42) as f32;
                                 let tw = ((time * 2.2 + s as f32).sin() * 0.5 + 0.5) * 180.0 + 60.0;
-                                p.circle_filled(Pos2::new(sx, sy), if s % 4 == 0 { 1.3 } else { 0.85 }, VelvaTheme::white_alpha(tw as u8));
+                                p.circle_filled(
+                                    Pos2::new(sx, sy),
+                                    if s % 4 == 0 { 1.3 } else { 0.85 },
+                                    VelvaTheme::white_alpha(tw as u8),
+                                );
                             }
                         }
                         AccentTintMode::PureBlack => {
-                            p.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x04, 0x04, 0x06));
+                            p.rect_filled(
+                                r,
+                                CornerRadius::same(14),
+                                Color32::from_rgb(0x04, 0x04, 0x06),
+                            );
                         }
                         AccentTintMode::Vibrant => {
                             let v1 = accent_col;
@@ -3990,7 +5085,11 @@ impl VelvaDesktopApp {
                     }
 
                     let footer = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 26.0), r.max);
-                    p.rect_filled(footer, CornerRadius::same(14), Color32::from_rgba_unmultiplied(6, 8, 14, 195));
+                    p.rect_filled(
+                        footer,
+                        CornerRadius::same(14),
+                        Color32::from_rgba_unmultiplied(6, 8, 14, 195),
+                    );
                     p.text(
                         footer.center(),
                         egui::Align2::CENTER_CENTER,
@@ -4000,7 +5099,14 @@ impl VelvaDesktopApp {
                     );
 
                     if active && !self.power_saver {
-                        crate::theme::paint_feathered_rounded_rect(ui.painter(), r, 14.0, 12.0, accent_col, 0.42);
+                        crate::theme::paint_feathered_rounded_rect(
+                            ui.painter(),
+                            r,
+                            14.0,
+                            12.0,
+                            accent_col,
+                            0.42,
+                        );
                     }
                     ui.painter().rect_stroke(
                         r,
@@ -4028,9 +5134,19 @@ impl VelvaDesktopApp {
                     let active = self.config.font_family == ff;
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(ff.label()).size(12.5).color(if active { Color32::BLACK } else { VelvaTheme::TEXT_PRIMARY }))
-                                .fill(if active { accent_col } else { VelvaTheme::FILL_DEFAULT })
-                                .corner_radius(CornerRadius::same(14)),
+                            egui::Button::new(RichText::new(ff.label()).size(12.5).color(
+                                if active {
+                                    Color32::BLACK
+                                } else {
+                                    VelvaTheme::TEXT_PRIMARY
+                                },
+                            ))
+                            .fill(if active {
+                                accent_col
+                            } else {
+                                VelvaTheme::FILL_DEFAULT
+                            })
+                            .corner_radius(CornerRadius::same(14)),
                         )
                         .clicked()
                     {
@@ -4042,22 +5158,48 @@ impl VelvaDesktopApp {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Escala UI:").size(13.5).color(VelvaTheme::TEXT_SECONDARY));
+                ui.label(
+                    RichText::new("Escala UI:")
+                        .size(13.5)
+                        .color(VelvaTheme::TEXT_SECONDARY),
+                );
                 let mut pct = (self.config.ui_scale * 100.0).round();
-                if ui.add(egui::Slider::new(&mut pct, 90.0..=115.0).step_by(1.0).suffix("%")).changed() {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, 90.0..=115.0)
+                            .step_by(1.0)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
                     self.config.ui_scale = (pct / 100.0).clamp(0.90, 1.15);
                     appearance_dirty = true;
                     config_dirty = true;
                 }
                 ui.add_space(14.0);
-                ui.label(RichText::new("Blur Glass:").size(13.5).color(VelvaTheme::TEXT_SECONDARY));
+                ui.label(
+                    RichText::new("Blur Glass:")
+                        .size(13.5)
+                        .color(VelvaTheme::TEXT_SECONDARY),
+                );
                 let mut blur_pct = (self.config.blur_intensity * 100.0).round();
-                if ui.add(egui::Slider::new(&mut blur_pct, 20.0..=150.0).step_by(5.0).suffix("%")).changed() {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut blur_pct, 20.0..=150.0)
+                            .step_by(5.0)
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
                     self.config.blur_intensity = (blur_pct / 100.0).clamp(0.20, 1.50);
                     config_dirty = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let lbl = if self.power_saver { "Ahorro Energía: ON" } else { "Ahorro Energía" };
+                    let lbl = if self.power_saver {
+                        "Ahorro Energía: ON"
+                    } else {
+                        "Ahorro Energía"
+                    };
                     if ui.checkbox(&mut self.power_saver, lbl).changed() {
                         self.config.power_saver = self.power_saver;
                         config_dirty = true;
@@ -4072,9 +5214,19 @@ impl VelvaDesktopApp {
         VelvaTheme::glass_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Automix & DJ Crossfade Pro").size(16.0).strong().color(VelvaTheme::TEXT_PRIMARY));
+                ui.label(
+                    RichText::new("Automix & DJ Crossfade Pro")
+                        .size(16.0)
+                        .strong()
+                        .color(VelvaTheme::TEXT_PRIMARY),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{:.1}s de transición", self.config.crossfade_secs)).size(12.5).strong().color(accent_col));
+                    ui.label(
+                        RichText::new(format!("{:.1}s de transición", self.config.crossfade_secs))
+                            .size(12.5)
+                            .strong()
+                            .color(accent_col),
+                    );
                 });
             });
             ui.add_space(8.0);
@@ -4085,9 +5237,19 @@ impl VelvaDesktopApp {
                     let active = self.config.mix_curve == curve;
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(curve.label()).size(12.5).color(if active { Color32::BLACK } else { VelvaTheme::TEXT_PRIMARY }))
-                                .fill(if active { accent_col } else { VelvaTheme::FILL_DEFAULT })
-                                .corner_radius(CornerRadius::same(14)),
+                            egui::Button::new(RichText::new(curve.label()).size(12.5).color(
+                                if active {
+                                    Color32::BLACK
+                                } else {
+                                    VelvaTheme::TEXT_PRIMARY
+                                },
+                            ))
+                            .fill(if active {
+                                accent_col
+                            } else {
+                                VelvaTheme::FILL_DEFAULT
+                            })
+                            .corner_radius(CornerRadius::same(14)),
                         )
                         .clicked()
                     {
@@ -4098,10 +5260,20 @@ impl VelvaDesktopApp {
                 }
             });
 
-            ui.add_space(10.0);
-            let (graph_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
-            ui.painter().rect_filled(graph_rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(8, 10, 16, 175));
-            ui.painter().rect_stroke(graph_rect, CornerRadius::same(12), Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER), egui::StrokeKind::Inside);
+            ui.add_space(6.0);
+            let (graph_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+            ui.painter().rect_filled(
+                graph_rect,
+                CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(8, 10, 16, 175),
+            );
+            ui.painter().rect_stroke(
+                graph_rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER),
+                egui::StrokeKind::Inside,
+            );
             let inner_g = graph_rect.shrink2(Vec2::new(14.0, 10.0));
             let segs = 36usize;
             for i in 0..segs {
@@ -4117,29 +5289,52 @@ impl VelvaDesktopApp {
                     VelvaTheme::white_alpha(150)
                 };
                 ui.painter().line_segment(
-                    [Pos2::new(x0, inner_g.bottom() - inner_g.height() * out0), Pos2::new(x1, inner_g.bottom() - inner_g.height() * out1)],
+                    [
+                        Pos2::new(x0, inner_g.bottom() - inner_g.height() * out0),
+                        Pos2::new(x1, inner_g.bottom() - inner_g.height() * out1),
+                    ],
                     Stroke::new(2.0_f32, out_col),
                 );
                 ui.painter().line_segment(
-                    [Pos2::new(x0, inner_g.bottom() - inner_g.height() * in0), Pos2::new(x1, inner_g.bottom() - inner_g.height() * in1)],
+                    [
+                        Pos2::new(x0, inner_g.bottom() - inner_g.height() * in0),
+                        Pos2::new(x1, inner_g.bottom() - inner_g.height() * in1),
+                    ],
                     Stroke::new(2.4_f32, accent_col),
                 );
             }
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Crossfade:").size(13.5).color(VelvaTheme::TEXT_SECONDARY));
-                if ui.add(egui::Slider::new(&mut self.config.crossfade_secs, 0.0..=12.0).step_by(0.5).suffix(" s")).changed() {
+                ui.label(
+                    RichText::new("Crossfade:")
+                        .size(13.5)
+                        .color(VelvaTheme::TEXT_SECONDARY),
+                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.config.crossfade_secs, 0.0..=12.0)
+                            .step_by(0.5)
+                            .suffix(" s"),
+                    )
+                    .changed()
+                {
                     automix_dirty = true;
                     config_dirty = true;
                 }
                 ui.add_space(10.0);
-                if ui.checkbox(&mut self.config.trim_silence, "Trim Silence").changed() {
+                if ui
+                    .checkbox(&mut self.config.trim_silence, "Trim Silence")
+                    .changed()
+                {
                     automix_dirty = true;
                     config_dirty = true;
                 }
                 ui.add_space(10.0);
-                if ui.checkbox(&mut self.config.volume_normalization, "Normalización LUFS").changed() {
+                if ui
+                    .checkbox(&mut self.config.volume_normalization, "Normalización LUFS")
+                    .changed()
+                {
                     automix_dirty = true;
                     config_dirty = true;
                 }
@@ -4153,8 +5348,19 @@ impl VelvaDesktopApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (eq_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                paint_icon(ui.painter(), eq_r.center(), 15.0, VelvaIcon::Equalizer, VelvaTheme::TEXT_PRIMARY);
-                ui.label(RichText::new("Ecualizador (5 Bandas)").size(16.0).strong().color(VelvaTheme::TEXT_PRIMARY));
+                paint_icon(
+                    ui.painter(),
+                    eq_r.center(),
+                    15.0,
+                    VelvaIcon::Equalizer,
+                    VelvaTheme::TEXT_PRIMARY,
+                );
+                ui.label(
+                    RichText::new("Ecualizador (5 Bandas)")
+                        .size(16.0)
+                        .strong()
+                        .color(VelvaTheme::TEXT_PRIMARY),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Reset").clicked() {
                         self.config.eq_preset = VelvaEqPreset::Flat;
@@ -4171,9 +5377,19 @@ impl VelvaDesktopApp {
                     let active = self.config.eq_preset == preset;
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(preset.label()).size(12.5).color(if active { Color32::BLACK } else { VelvaTheme::TEXT_PRIMARY }))
-                                .fill(if active { accent_col } else { VelvaTheme::FILL_DEFAULT })
-                                .corner_radius(CornerRadius::same(14)),
+                            egui::Button::new(RichText::new(preset.label()).size(12.5).color(
+                                if active {
+                                    Color32::BLACK
+                                } else {
+                                    VelvaTheme::TEXT_PRIMARY
+                                },
+                            ))
+                            .fill(if active {
+                                accent_col
+                            } else {
+                                VelvaTheme::FILL_DEFAULT
+                            })
+                            .corner_radius(CornerRadius::same(14)),
                         )
                         .clicked()
                     {
@@ -4189,13 +5405,24 @@ impl VelvaDesktopApp {
             ui.add_space(8.0);
             for (idx, label) in VELVA_EQ_BAND_LABELS.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.add_sized([56.0, 22.0], egui::Label::new(RichText::new(*label).size(13.0).color(VelvaTheme::TEXT_SECONDARY)));
+                    ui.add_sized(
+                        [56.0, 22.0],
+                        egui::Label::new(
+                            RichText::new(*label)
+                                .size(13.0)
+                                .color(VelvaTheme::TEXT_SECONDARY),
+                        ),
+                    );
                     let mut val = self.config.eq_gains[idx];
                     let slider_w = (ui.available_width() - 70.0).clamp(140.0, 360.0);
                     let resp = ui
                         .scope(|ui| {
                             ui.style_mut().spacing.slider_width = slider_w;
-                            ui.add(egui::Slider::new(&mut val, -12.0..=12.0).step_by(0.5).show_value(false))
+                            ui.add(
+                                egui::Slider::new(&mut val, -12.0..=12.0)
+                                    .step_by(0.5)
+                                    .show_value(false),
+                            )
                         })
                         .inner;
                     if resp.changed() {
@@ -4204,7 +5431,11 @@ impl VelvaDesktopApp {
                         self.audio.set_eq_gains(self.config.eq_gains);
                         config_dirty = true;
                     }
-                    ui.label(RichText::new(format!("{:+.1} dB", self.config.eq_gains[idx])).size(12.5).color(VelvaTheme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new(format!("{:+.1} dB", self.config.eq_gains[idx]))
+                            .size(12.5)
+                            .color(VelvaTheme::TEXT_PRIMARY),
+                    );
                 });
             }
         });
@@ -4214,7 +5445,12 @@ impl VelvaDesktopApp {
         // 5. Calidad de Audio, Letras, Sleep Timer y Límite LRU de Caché
         VelvaTheme::glass_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Audio, Letras, Sleep Timer & Caché LRU").size(16.0).strong().color(VelvaTheme::TEXT_PRIMARY));
+            ui.label(
+                RichText::new("Audio, Letras, Sleep Timer & Caché LRU")
+                    .size(16.0)
+                    .strong()
+                    .color(VelvaTheme::TEXT_PRIMARY),
+            );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 for (q, label) in [
@@ -4230,27 +5466,49 @@ impl VelvaDesktopApp {
             });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Offset letras:").size(13.5).color(VelvaTheme::TEXT_SECONDARY));
+                ui.label(
+                    RichText::new("Offset letras:")
+                        .size(13.5)
+                        .color(VelvaTheme::TEXT_SECONDARY),
+                );
                 if ui.button("-50ms").clicked() {
-                    self.player_ui.lyrics_offset_ms = (self.player_ui.lyrics_offset_ms - 50).clamp(-5000, 5000);
+                    self.player_ui.lyrics_offset_ms =
+                        (self.player_ui.lyrics_offset_ms - 50).clamp(-5000, 5000);
                     self.config.lyrics_offset_ms = self.player_ui.lyrics_offset_ms;
                     config_dirty = true;
                 }
-                ui.label(RichText::new(format!("{:+}ms", self.player_ui.lyrics_offset_ms)).size(14.5).strong());
+                ui.label(
+                    RichText::new(format!("{:+}ms", self.player_ui.lyrics_offset_ms))
+                        .size(14.5)
+                        .strong(),
+                );
                 if ui.button("+50ms").clicked() {
-                    self.player_ui.lyrics_offset_ms = (self.player_ui.lyrics_offset_ms + 50).clamp(-5000, 5000);
+                    self.player_ui.lyrics_offset_ms =
+                        (self.player_ui.lyrics_offset_ms + 50).clamp(-5000, 5000);
                     self.config.lyrics_offset_ms = self.player_ui.lyrics_offset_ms;
                     config_dirty = true;
                 }
                 ui.add_space(14.0);
-                ui.label(RichText::new("Sleep Timer:").size(13.5).color(VelvaTheme::TEXT_SECONDARY));
+                ui.label(
+                    RichText::new("Sleep Timer:")
+                        .size(13.5)
+                        .color(VelvaTheme::TEXT_SECONDARY),
+                );
                 for (mins, lbl) in [(0u32, "Off"), (15, "15m"), (30, "30m"), (60, "60m")] {
                     let active = self.sleep_timer_mins == mins;
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(lbl).size(12.0).color(if active { Color32::BLACK } else { VelvaTheme::TEXT_PRIMARY }))
-                                .fill(if active { accent_col } else { VelvaTheme::FILL_DEFAULT })
-                                .corner_radius(CornerRadius::same(12)),
+                            egui::Button::new(RichText::new(lbl).size(12.0).color(if active {
+                                Color32::BLACK
+                            } else {
+                                VelvaTheme::TEXT_PRIMARY
+                            }))
+                            .fill(if active {
+                                accent_col
+                            } else {
+                                VelvaTheme::FILL_DEFAULT
+                            })
+                            .corner_radius(CornerRadius::same(12)),
                         )
                         .clicked()
                     {
@@ -4264,16 +5522,29 @@ impl VelvaDesktopApp {
                 }
                 if let Some(until) = self.sleep_timer_until {
                     let rem_s = until.saturating_duration_since(Instant::now()).as_secs();
-                    ui.label(RichText::new(format!("({}:{:02})", rem_s / 60, rem_s % 60)).size(12.0).color(accent_col));
+                    ui.label(
+                        RichText::new(format!("({}:{:02})", rem_s / 60, rem_s % 60))
+                            .size(12.0)
+                            .color(accent_col),
+                    );
                 }
             });
 
             ui.add_space(10.0);
-            let total_bytes = VelvaMediaCache::disk_cache_bytes() + VelvaLyricsEngine::cache_size_bytes();
+            let total_bytes = self
+                .cached_disk_cache_bytes
+                .filter(|(_, cached_at)| cached_at.elapsed() < Duration::from_secs(10))
+                .map(|(bytes, _)| bytes)
+                .unwrap_or_else(|| {
+                    let bytes =
+                        VelvaMediaCache::disk_cache_bytes() + VelvaLyricsEngine::cache_size_bytes();
+                    self.cached_disk_cache_bytes = Some((bytes, Instant::now()));
+                    bytes
+                });
             let mb = total_bytes as f64 / (1024.0 * 1024.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("Caché en disco: {mb:.1} MB / Límite LRU:"))
+                    RichText::new(format!("Caché en disco: {mb:.1} MB / LRU:"))
                         .size(13.0)
                         .color(VelvaTheme::TEXT_SECONDARY),
                 );
@@ -4281,9 +5552,21 @@ impl VelvaDesktopApp {
                     let active = self.config.cache_limit_mb == limit;
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(format!("{limit} MB")).size(12.0).color(if active { Color32::BLACK } else { VelvaTheme::TEXT_PRIMARY }))
-                                .fill(if active { accent_col } else { VelvaTheme::FILL_DEFAULT })
-                                .corner_radius(CornerRadius::same(12)),
+                            egui::Button::new(
+                                RichText::new(format!("{limit} MB"))
+                                    .size(12.0)
+                                    .color(if active {
+                                        Color32::BLACK
+                                    } else {
+                                        VelvaTheme::TEXT_PRIMARY
+                                    }),
+                            )
+                            .fill(if active {
+                                accent_col
+                            } else {
+                                VelvaTheme::FILL_DEFAULT
+                            })
+                            .corner_radius(CornerRadius::same(12)),
                         )
                         .clicked()
                     {
@@ -4295,6 +5578,9 @@ impl VelvaDesktopApp {
                 if ui.button("Vaciar Caché").clicked() {
                     self.media.clear_disk_cache();
                     VelvaLyricsEngine::clear_cache();
+                    let bytes =
+                        VelvaMediaCache::disk_cache_bytes() + VelvaLyricsEngine::cache_size_bytes();
+                    self.cached_disk_cache_bytes = Some((bytes, Instant::now()));
                     self.status = "Caché local liberada".to_string();
                 }
             });
@@ -4320,7 +5606,9 @@ impl VelvaDesktopApp {
         if self.qr_encoded_uri == uri && self.qr_texture.is_some() {
             return;
         }
-        let Ok(code) = qrcode::QrCode::with_error_correction_level(uri.as_bytes(), qrcode::EcLevel::H) else {
+        let Ok(code) =
+            qrcode::QrCode::with_error_correction_level(uri.as_bytes(), qrcode::EcLevel::H)
+        else {
             return;
         };
         let modules = code.width();
@@ -4337,22 +5625,31 @@ impl VelvaDesktopApp {
                     let py0 = (my + quiet) * scale;
                     for dy in 0..scale {
                         for dx in 0..scale {
-                            pixels[(py0 + dy) * img_size + (px0 + dx)] = Color32::from_rgb(10, 12, 20);
+                            pixels[(py0 + dy) * img_size + (px0 + dx)] =
+                                Color32::from_rgb(10, 12, 20);
                         }
                     }
                 }
             }
         }
-        let color_img = egui::ColorImage { size: [img_size, img_size], pixels };
-        self.qr_texture = Some(ctx.load_texture("velva_qr_auth_tex", color_img, egui::TextureOptions::NEAREST));
+        let color_img = egui::ColorImage {
+            size: [img_size, img_size],
+            pixels,
+        };
+        self.qr_texture = Some(ctx.load_texture(
+            "velva_qr_auth_tex",
+            color_img,
+            egui::TextureOptions::NEAREST,
+        ));
         self.qr_encoded_uri = uri.to_string();
     }
 
     fn render_sync_modal(&mut self, ctx: &egui::Context) {
         if !self.sync_modal_open {
+            self.lan_start_attempted = false;
             return;
         }
-        if self.lan_server.is_none() && !self.busy {
+        if self.lan_server.is_none() && !self.busy && !self.lan_start_attempted {
             self.start_lan_server();
         }
         let pending_qr_uri = self.lan_server.as_ref().map(|s| s.qr_uri.clone());
@@ -4366,8 +5663,6 @@ impl VelvaDesktopApp {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
-
         let dom_col = self.media.ambient.blended_color(self.power_saver);
         let accent_col = VelvaTheme::vibrant_accent_color(dom_col);
 
@@ -4376,7 +5671,11 @@ impl VelvaDesktopApp {
             .fixed_pos(Pos2::ZERO)
             .show(ctx, |ui| {
                 let screen = ctx.screen_rect();
-                ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 185));
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                );
                 if ui.allocate_rect(screen, Sense::click()).clicked() {
                     self.config.onboarding_seen = true;
                     self.config.save();
@@ -4481,6 +5780,9 @@ impl VelvaDesktopApp {
                                     )
                                     .clicked()
                                 {
+                                    if tab == SyncModalTab::WifiPin && self.sync_tab != tab {
+                                        self.sync_error.clear();
+                                    }
                                     self.sync_tab = tab;
                                 }
                             }
@@ -4757,6 +6059,7 @@ impl VelvaDesktopApp {
                                         {
                                             self.session = None;
                                             self.remote_playback = None;
+                                            self.remote_playback_track = None;
                                             self.last_sync_at.clear();
                                             VelvaDesktopConfig::clear_session();
                                             self.status = "Sesión cerrada".to_string();
@@ -5098,7 +6401,7 @@ impl VelvaDesktopApp {
     }
 
     fn render_remote_handoff_banner(&mut self, ctx: &egui::Context) {
-        let Some(remote) = self.remote_playback.clone() else {
+        let Some(remote) = self.remote_playback.as_ref() else {
             return;
         };
         if let Some(dismissed) = self.dismissed_remote_updated_at {
@@ -5106,10 +6409,7 @@ impl VelvaDesktopApp {
                 return;
             }
         }
-        let Some(ref track_json) = remote.track_json else {
-            return;
-        };
-        let Ok(track) = serde_json::from_str::<VelvaTrack>(track_json) else {
+        let Some(track) = self.remote_playback_track.as_ref() else {
             return;
         };
 
@@ -5132,6 +6432,9 @@ impl VelvaDesktopApp {
         } else {
             extrapolated_pos_ms
         };
+        let device_name = remote.device_name.clone();
+        let updated_at = remote.updated_at;
+        let track_title = track.title.clone();
 
         egui::Window::new("velva_remote_handoff_banner")
             .title_bar(false)
@@ -5151,14 +6454,14 @@ impl VelvaDesktopApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(format!("Sonando en {}", remote.device_name))
+                            RichText::new(format!("Sonando en {device_name}"))
                                 .size(11.5)
                                 .color(VelvaTheme::TEXT_MUTED),
                         );
                         ui.label(
                             RichText::new(format!(
                                 "{} ({})",
-                                track.title,
+                                track_title,
                                 format_duration(display_ms)
                             ))
                             .size(13.5)
@@ -5171,7 +6474,7 @@ impl VelvaDesktopApp {
                             .button(RichText::new("✕").size(12.5).color(VelvaTheme::TEXT_MUTED))
                             .clicked()
                         {
-                            self.dismissed_remote_updated_at = Some(remote.updated_at);
+                            self.dismissed_remote_updated_at = Some(updated_at);
                         }
                         if ui
                             .add(
@@ -5186,12 +6489,17 @@ impl VelvaDesktopApp {
                             )
                             .clicked()
                         {
-                            self.resume_remote_playback(&remote);
-                            if remote.queue.is_empty() {
-                                self.append_autoplay_radio(track.clone());
+                            if let Some(remote) = self.remote_playback.clone() {
+                                self.resume_remote_playback(&remote);
+                                if remote.queue.is_empty() {
+                                    if let Some(track) = self.remote_playback_track.clone() {
+                                        self.append_autoplay_radio(track);
+                                    }
+                                }
                             }
-                            self.dismissed_remote_updated_at = Some(remote.updated_at);
+                            self.dismissed_remote_updated_at = Some(updated_at);
                             self.remote_playback = None;
+                            self.remote_playback_track = None;
                         }
                     });
                 });
@@ -5217,7 +6525,9 @@ impl VelvaDesktopApp {
                 .unwrap_or(1.0);
             let raw = (elapsed / 0.18).clamp(0.0, 1.0);
             if raw < 1.0 {
-                ctx.request_repaint();
+                if !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
             }
             ease_out_cubic_bezier(raw)
         };
@@ -5229,7 +6539,8 @@ impl VelvaDesktopApp {
 
         // Posicionar pegado a los 3 puntos (invierte hacia arriba si está cerca del borde inferior)
         let anchor = self.playlist_picker_anchor;
-        let x = (anchor.x - menu_w + 6.0).clamp(screen.left() + 12.0, screen.right() - menu_w - 12.0);
+        let x =
+            (anchor.x - menu_w + 6.0).clamp(screen.left() + 12.0, screen.right() - menu_w - 12.0);
         let flip_up = anchor.y + est_h + 16.0 > screen.bottom();
         let base_y = if flip_up {
             (anchor.y - est_h - 28.0).max(screen.top() + 12.0)
@@ -5256,7 +6567,7 @@ impl VelvaDesktopApp {
         let dom = self.media.ambient.blended_color(self.power_saver);
         let is_liked = self.favorite_ids.contains(&track.id);
 
-         let accent_col = VelvaTheme::vibrant_accent_color(dom);
+        let accent_col = VelvaTheme::vibrant_accent_color(dom);
 
         egui::Area::new(egui::Id::new("velva_exotic_track_dropdown"))
             .order(egui::Order::Tooltip)
@@ -5267,7 +6578,12 @@ impl VelvaDesktopApp {
                     .fill(Color32::from_rgba_unmultiplied(11, 13, 21, 246))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 110),
+                        Color32::from_rgba_unmultiplied(
+                            accent_col.r(),
+                            accent_col.g(),
+                            accent_col.b(),
+                            110,
+                        ),
                     ))
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(egui::Margin::same(10));
@@ -5301,11 +6617,13 @@ impl VelvaDesktopApp {
                     );
                     ui.add_space(6.0);
 
-                    let draw_item = |ui: &mut Ui, icon: VelvaIcon, icon_col: Color32, label: &str| -> bool {
-                        let (r, item_resp) = ui.allocate_exact_size(
-                            Vec2::new(menu_w - 20.0, 30.0),
-                            Sense::click(),
-                        );
+                    let draw_item = |ui: &mut Ui,
+                                     icon: VelvaIcon,
+                                     icon_col: Color32,
+                                     label: &str|
+                     -> bool {
+                        let (r, item_resp) =
+                            ui.allocate_exact_size(Vec2::new(menu_w - 20.0, 30.0), Sense::click());
                         let hov_t = ui.ctx().animate_bool_with_time(
                             ui.make_persistent_id(("velva_dd_item", label)),
                             item_resp.hovered(),
@@ -5314,7 +6632,12 @@ impl VelvaDesktopApp {
                         if hov_t > 0.01 {
                             let bg = crate::media::lerp_color(
                                 Color32::TRANSPARENT,
-                                Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 44),
+                                Color32::from_rgba_unmultiplied(
+                                    accent_col.r(),
+                                    accent_col.g(),
+                                    accent_col.b(),
+                                    44,
+                                ),
                                 hov_t,
                             );
                             ui.painter().rect_filled(r, CornerRadius::same(9), bg);
@@ -5350,8 +6673,16 @@ impl VelvaDesktopApp {
                     if draw_item(
                         ui,
                         VelvaIcon::Heart(is_liked),
-                        if is_liked { VelvaTheme::HEART_ACTIVE } else { VelvaTheme::white_alpha(200) },
-                        if is_liked { "Quitar de Favoritos" } else { "Guardar en Favoritos" },
+                        if is_liked {
+                            VelvaTheme::HEART_ACTIVE
+                        } else {
+                            VelvaTheme::white_alpha(200)
+                        },
+                        if is_liked {
+                            "Quitar de Favoritos"
+                        } else {
+                            "Guardar en Favoritos"
+                        },
                     ) {
                         deferred.push(DeferredAction::ToggleLike(track.clone()));
                         self.playlist_picker_track = None;
@@ -5374,10 +6705,9 @@ impl VelvaDesktopApp {
                             VelvaTheme::white_alpha(190),
                             "Ver perfil del artista",
                         ) {
-                            let bid = first_art
-                                .browse_id
-                                .clone()
-                                .or_else(|| (!first_art.id.is_empty()).then(|| first_art.id.clone()));
+                            let bid = first_art.browse_id.clone().or_else(|| {
+                                (!first_art.id.is_empty()).then(|| first_art.id.clone())
+                            });
                             deferred.push(DeferredAction::OpenArtist(first_art.name.clone(), bid));
                             self.playlist_picker_track = None;
                         }
@@ -5393,12 +6723,7 @@ impl VelvaDesktopApp {
                     ui.add_space(2.0);
 
                     for pl in self.snapshot.playlists.iter().take(5) {
-                        if draw_item(
-                            ui,
-                            VelvaIcon::Plus,
-                            accent_col,
-                            &pl.name,
-                        ) {
+                        if draw_item(ui, VelvaIcon::Plus, accent_col, &pl.name) {
                             deferred.push(DeferredAction::AddTrackToPlaylist(
                                 pl.id.clone(),
                                 track.clone(),
@@ -5421,7 +6746,10 @@ impl VelvaDesktopApp {
                             .add_sized(
                                 [34.0, 26.0],
                                 egui::Button::new(
-                                    RichText::new("＋").size(13.0).strong().color(Color32::BLACK),
+                                    RichText::new("＋")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Color32::BLACK),
                                 )
                                 .fill(accent_col)
                                 .corner_radius(CornerRadius::same(8)),
@@ -5689,7 +7017,15 @@ impl eframe::App for VelvaDesktopApp {
         let cur_status = self.audio.status();
         let is_playing = cur_status == VelvaPlaybackStatus::Playing;
         let is_loading = cur_status == VelvaPlaybackStatus::Loading;
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let has_focus = ctx.input(|i| i.focused);
+        self.audio.set_spectrum_enabled(
+            is_playing
+                && !is_minimized
+                && !self.power_saver
+                && (self.player_ui.fullscreen_open
+                    || matches!(self.tab, NavTab::Home | NavTab::Library)),
+        );
         let current_track = self.audio.current_track();
         let pos_ms = if is_loading {
             0
@@ -5705,36 +7041,14 @@ impl eframe::App for VelvaDesktopApp {
             }
         }
 
-        // Handoff: consulta cada 2.5s o al ganar foco
+        // Handoff: consulta cada 10s o inmediatamente al recuperar el foco.
         if self.session.is_some() {
             let gained_focus = has_focus && !self.was_focused;
-            if gained_focus || self.last_poll_playback.elapsed() >= Duration::from_millis(2500) {
+            if gained_focus || self.last_poll_playback.elapsed() >= Duration::from_secs(10) {
                 self.poll_playback_state();
             }
-            ctx.request_repaint_after(Duration::from_millis(2500));
         }
         self.was_focused = has_focus;
-
-        // Refresco fluido a los máximos Hz nativos del monitor vía VSync (0% cuando está minimizado o en pausa):
-        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if !is_minimized {
-            if self.power_saver {
-                if is_playing || is_loading {
-                    ctx.request_repaint_after(Duration::from_millis(180));
-                }
-            } else if is_playing
-                || is_loading
-                || matches!(
-                    self.config.accent_tint_mode,
-                    AccentTintMode::StarryNight | AccentTintMode::AutoSky
-                )
-                || self.media.ambient.progress(false) < 1.0
-                || self.view_fade_started.is_some()
-                || !self.heart_bounces.is_empty()
-            {
-                ctx.request_repaint();
-            }
-        }
 
         let ambient_cover_url = current_track
             .as_ref()
@@ -5745,7 +7059,7 @@ impl eframe::App for VelvaDesktopApp {
             .sync_ambient_target(&self.rt, ambient_cover_url.as_deref(), self.power_saver);
 
         if !is_minimized && !self.power_saver && self.media.ambient.progress(false) < 1.0 {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         let mut player_actions = Vec::new();
@@ -5806,7 +7120,9 @@ impl eframe::App for VelvaDesktopApp {
                     self.pre_mute_volume = Some(vol);
                     player_actions.push(PlayerAction::SetVolume(0.0));
                 } else {
-                    player_actions.push(PlayerAction::SetVolume(self.pre_mute_volume.unwrap_or(0.85)));
+                    player_actions.push(PlayerAction::SetVolume(
+                        self.pre_mute_volume.unwrap_or(0.85),
+                    ));
                 }
             }
             if key_l && current_track.is_some() {
@@ -5833,17 +7149,31 @@ impl eframe::App for VelvaDesktopApp {
             .input(|i| i.pointer.hover_pos())
             .map(|p| {
                 Vec2::new(
-                    ((p.x - full_screen.center().x) / (full_screen.width().max(1.0) * 0.5)).clamp(-1.0, 1.0),
-                    ((p.y - full_screen.center().y) / (full_screen.height().max(1.0) * 0.5)).clamp(-1.0, 1.0),
+                    ((p.x - full_screen.center().x) / (full_screen.width().max(1.0) * 0.5))
+                        .clamp(-1.0, 1.0),
+                    ((p.y - full_screen.center().y) / (full_screen.height().max(1.0) * 0.5))
+                        .clamp(-1.0, 1.0),
                 )
             })
             .unwrap_or(Vec2::ZERO);
-        let px_moving = self.parallax_x_spring.step(raw_ptr.x, dt, self.power_saver);
-        let py_moving = self.parallax_y_spring.step(raw_ptr.y, dt, self.power_saver);
-        if (px_moving || py_moving) && !self.power_saver {
-            ctx.request_repaint();
-        }
-        let smooth_ptr = Vec2::new(self.parallax_x_spring.value, self.parallax_y_spring.value);
+        let sky_mode = matches!(
+            self.config.accent_tint_mode,
+            AccentTintMode::StarryNight | AccentTintMode::AutoSky
+        );
+        let smooth_ptr = if sky_mode {
+            self.parallax_x_spring.step(raw_ptr.x, dt, self.power_saver);
+            self.parallax_y_spring.step(raw_ptr.y, dt, self.power_saver);
+            if !self.power_saver
+                && !is_minimized
+                && ((raw_ptr.x - self.parallax_x_spring.value).abs() > 0.02
+                    || (raw_ptr.y - self.parallax_y_spring.value).abs() > 0.02)
+            {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+            Vec2::new(self.parallax_x_spring.value, self.parallax_y_spring.value)
+        } else {
+            Vec2::ZERO
+        };
 
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
         let app_time = ctx.input(|i| i.time);
@@ -5920,8 +7250,11 @@ impl eframe::App for VelvaDesktopApp {
                         let (mx_r, mx_resp) =
                             ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::click());
                         if mx_resp.hovered() {
-                            ui.painter()
-                                .rect_filled(mx_r, CornerRadius::same(8), VelvaTheme::FILL_HOVER);
+                            ui.painter().rect_filled(
+                                mx_r,
+                                CornerRadius::same(8),
+                                VelvaTheme::FILL_HOVER,
+                            );
                         }
                         paint_icon(
                             ui.painter(),
@@ -5937,8 +7270,11 @@ impl eframe::App for VelvaDesktopApp {
                         let (mn_r, mn_resp) =
                             ui.allocate_exact_size(Vec2::new(42.0, 30.0), Sense::click());
                         if mn_resp.hovered() {
-                            ui.painter()
-                                .rect_filled(mn_r, CornerRadius::same(8), VelvaTheme::FILL_HOVER);
+                            ui.painter().rect_filled(
+                                mn_r,
+                                CornerRadius::same(8),
+                                VelvaTheme::FILL_HOVER,
+                            );
                         }
                         paint_icon(
                             ui.painter(),
@@ -5959,13 +7295,38 @@ impl eframe::App for VelvaDesktopApp {
         } else {
             0.0
         };
-        if self
-            .fullscreen_spring
-            .step(fs_target, dt, self.power_saver)
-        {
-            ctx.request_repaint();
+        if self.fullscreen_spring.step(fs_target, dt, self.power_saver) && !is_minimized {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         let fs_t = self.fullscreen_spring.value.clamp(0.0, 1.0);
+        if !is_minimized {
+            if fs_t > 0.01 && fs_t < 0.99 {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else if self.player_ui.fullscreen_open {
+                let lyrics_active = self
+                    .lyrics
+                    .as_ref()
+                    .is_some_and(|lyrics| !lyrics.synced_lines.is_empty());
+                let scroll_moving = self.player_ui.lyrics_scroll_spring.velocity.abs() > 0.01
+                    || (self.player_ui.target_lyrics_scroll_y
+                        - self.player_ui.lyrics_scroll_spring.value)
+                        .abs()
+                        > 0.01;
+                let active_line_moving = self.player_ui.last_auto_line >= 0
+                    && (self.player_ui.smooth_active_line - self.player_ui.last_auto_line as f32)
+                        .abs()
+                        > 0.004;
+                if scroll_moving || active_line_moving {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                } else if self.player_ui.show_queue_drawer || !is_playing || !lyrics_active {
+                    ctx.request_repaint_after(Duration::from_millis(1000));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            } else if is_playing {
+                ctx.request_repaint_after(Duration::from_millis(1000));
+            }
+        }
 
         // 3. Sidebar y Contenido Principal con Morphing Espacial 120Hz (se mantienen vivos durante la transición fs_t < 0.99)
         if fs_t < 0.99 {
@@ -5986,8 +7347,7 @@ impl eframe::App for VelvaDesktopApp {
                     ui.set_opacity(main_opacity);
                     ui.horizontal(|ui| {
                         if let Some(logo) = &self.logo_tex {
-                            let (r, _) =
-                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                             VelvaTheme::paint_rounded_texture(ui, r, 7, logo);
                         }
                         ui.add_space(8.0);
@@ -6078,7 +7438,7 @@ impl eframe::App for VelvaDesktopApp {
                         _ => None,
                     };
                     let nav_top_pos = ui.cursor().min;
-                    let row_h = 44.0_f32;
+                    let row_h = 48.0_f32;
                     let row_gap = 6.0_f32;
                     let row_w = ui.available_width();
 
@@ -6086,8 +7446,9 @@ impl eframe::App for VelvaDesktopApp {
                         if self
                             .sidebar_pill_spring
                             .step(target_idx, dt, self.power_saver)
+                            && !is_minimized
                         {
-                            ctx.request_repaint();
+                            ctx.request_repaint_after(Duration::from_millis(16));
                         }
                         let pill_y =
                             nav_top_pos.y + self.sidebar_pill_spring.value * (row_h + row_gap);
@@ -6109,9 +7470,9 @@ impl eframe::App for VelvaDesktopApp {
                             sidebar_accent.r(),
                             sidebar_accent.g(),
                             sidebar_accent.b(),
-                            34,
+                            20,
                         );
-                        let tr = Color32::from_rgba_unmultiplied(16, 20, 30, 22);
+                        let tr = Color32::from_rgba_unmultiplied(16, 20, 30, 20);
                         crate::theme::paint_rounded_gradient_rect(
                             ui.painter(),
                             pill_rect,
@@ -6130,7 +7491,7 @@ impl eframe::App for VelvaDesktopApp {
                                     sidebar_accent.r(),
                                     sidebar_accent.g(),
                                     sidebar_accent.b(),
-                                    105,
+                                    65,
                                 ),
                             ),
                             egui::StrokeKind::Inside,
@@ -6161,7 +7522,7 @@ impl eframe::App for VelvaDesktopApp {
                         paint_icon(
                             ui.painter(),
                             Pos2::new(row_r.left() + 18.0, row_r.center().y),
-                            17.0,
+                            19.5,
                             icon,
                             if selected {
                                 VelvaTheme::TEXT_PRIMARY
@@ -6173,7 +7534,7 @@ impl eframe::App for VelvaDesktopApp {
                             Pos2::new(row_r.left() + 38.0, row_r.center().y),
                             egui::Align2::LEFT_CENTER,
                             label,
-                            FontId::proportional(14.5),
+                            FontId::proportional(16.0),
                             if selected {
                                 VelvaTheme::TEXT_PRIMARY
                             } else {
@@ -6313,7 +7674,9 @@ impl eframe::App for VelvaDesktopApp {
                     let (slide_x, view_opacity) = if let Some(started) = self.view_fade_started {
                         let raw_t = (started.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
                         if raw_t < 1.0 {
-                            ctx.request_repaint();
+                            if !is_minimized {
+                                ctx.request_repaint_after(Duration::from_millis(16));
+                            }
                             let eased = ease_out_cubic_bezier(raw_t);
                             let dir = if self.last_view_key >= self.prev_view_key {
                                 1.0_f32
@@ -6331,10 +7694,7 @@ impl eframe::App for VelvaDesktopApp {
 
                     let content_area = Rect::from_min_max(
                         main_rect.min + Vec2::new(20.0 + slide_x, 4.0),
-                        Pos2::new(
-                            main_rect.right() - 24.0 + slide_x,
-                            main_rect.bottom() - 4.0,
-                        ),
+                        Pos2::new(main_rect.right() - 24.0 + slide_x, main_rect.bottom() - 4.0),
                     );
 
                     ui.scope_builder(egui::UiBuilder::new().max_rect(content_area), |ui| {
@@ -6449,9 +7809,12 @@ impl eframe::App for VelvaDesktopApp {
                             self.lyrics.as_ref(),
                             &self.queue,
                             self.queue_index,
+                            &self.snapshot.track_mixes,
                             self.spectrum,
                             fs_t,
                             self.remote_playback.as_ref(),
+                            (!self.lan_peer_input.trim().is_empty())
+                                .then_some(self.lan_peer_input.as_str()),
                             &mut player_actions,
                         );
                     });
@@ -6475,35 +7838,32 @@ impl eframe::App for VelvaDesktopApp {
                     ),
                 );
                 let morph_radius = 19.0 + (16.0 - 19.0) * fs_t;
-                let cover_tex = current_track
+                let full_cover = current_track
                     .as_ref()
                     .and_then(|t| t.best_cover_url())
                     .and_then(|u| {
                         self.media
                             .get_full(&self.rt, u)
-                            .map(|c| c.texture.clone())
-                            .or_else(|| self.media.get_thumb(&self.rt, u))
+                            .map(|c| (c.texture.clone(), c.kawarp_blur.clone()))
                     });
-                let dom_col = self.media.ambient.blended_color(self.power_saver);
-                let sec_col = self.media.ambient.blended_secondary_color(self.power_saver);
-                let accent_col = VelvaTheme::vibrant_accent_color(dom_col);
-                let sec_accent = VelvaTheme::vibrant_accent_color(sec_col);
+                let cover_tex = full_cover
+                    .as_ref()
+                    .map(|(texture, _)| texture.clone())
+                    .or_else(|| {
+                        current_track
+                            .as_ref()
+                            .and_then(|t| t.best_cover_url())
+                            .and_then(|u| self.media.get_thumb(&self.rt, u))
+                    });
+                let cover_blur_tex = full_cover.as_ref().map(|(_, blur)| blur);
 
                 egui::Area::new(egui::Id::new("velva_morph_flying_cover"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(Pos2::ZERO)
                     .interactable(false)
                     .show(ctx, |ui| {
-                        if !self.power_saver {
-                            crate::theme::paint_acoustic_corona(
-                                ui.painter(),
-                                morph_rect,
-                                morph_radius,
-                                accent_col,
-                                sec_accent,
-                                self.spectrum,
-                                app_time,
-                            );
+                        if let Some(blur) = cover_blur_tex {
+                            crate::player_ui::paint_cover_halo(ui, morph_rect, blur);
                         }
                         VelvaTheme::paint_cover_art(
                             ui,
@@ -6518,6 +7878,7 @@ impl eframe::App for VelvaDesktopApp {
         }
         self.render_theme_welcome_modal(ctx);
         self.render_sync_modal(ctx);
+        self.render_track_mix_modal(ctx);
         self.render_playlist_picker_modal(ctx, &mut deferred);
         self.render_remote_handoff_banner(ctx);
         self.apply_deferred(deferred);

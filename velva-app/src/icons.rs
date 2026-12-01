@@ -1,5 +1,28 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 
+const HEART_POINTS: [(f32, f32); 20] = [
+    (0.000000, 0.780000),
+    (-0.215040, 0.627680),
+    (-0.467520, 0.439840),
+    (-0.708480, 0.224160),
+    (-0.888960, -0.011680),
+    (-0.960000, -0.260000),
+    (-0.890880, -0.468480),
+    (-0.714240, -0.603040),
+    (-0.476160, -0.647360),
+    (-0.222720, -0.585120),
+    (0.000000, -0.400000),
+    (0.222720, -0.585120),
+    (0.476160, -0.647360),
+    (0.714240, -0.603040),
+    (0.890880, -0.468480),
+    (0.960000, -0.260000),
+    (0.888960, -0.011680),
+    (0.708480, 0.224160),
+    (0.467520, 0.439840),
+    (0.215040, 0.627680),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VelvaIcon {
     Home,
@@ -34,7 +57,13 @@ pub enum VelvaIcon {
     Sync,
 }
 
-pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaIcon, color: Color32) {
+pub fn paint_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    icon: VelvaIcon,
+    color: Color32,
+) {
     let r = size * 0.5;
     let stroke = Stroke::new((size * 0.11).clamp(1.25, 2.2), color);
 
@@ -77,7 +106,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             let stem2_top = center + Vec2::new(r * 0.55, -r * 0.70);
             painter.line_segment([head1 + Vec2::new(r * 0.19, 0.0), stem1_top], stroke);
             painter.line_segment([head2 + Vec2::new(r * 0.19, 0.0), stem2_top], stroke);
-            painter.line_segment([stem1_top, stem2_top], Stroke::new(stroke.width * 1.4, color));
+            painter.line_segment(
+                [stem1_top, stem2_top],
+                Stroke::new(stroke.width * 1.4, color),
+            );
         }
         VelvaIcon::Settings => {
             painter.circle_stroke(center, r * 0.44, stroke);
@@ -85,7 +117,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             for i in 0..8 {
                 let a = (i as f32 / 8.0) * std::f32::consts::TAU;
                 let dir = Vec2::new(a.cos(), a.sin());
-                painter.line_segment([center + dir * (r * 0.56), center + dir * (r * 0.80)], stroke);
+                painter.line_segment(
+                    [center + dir * (r * 0.56), center + dir * (r * 0.80)],
+                    stroke,
+                );
             }
         }
         VelvaIcon::Play => {
@@ -99,8 +134,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         VelvaIcon::Pause => {
             let w = (r * 0.28).max(2.0);
             let h = r * 1.16;
-            let left_r = Rect::from_center_size(center + Vec2::new(-r * 0.32, 0.0), Vec2::new(w, h));
-            let right_r = Rect::from_center_size(center + Vec2::new(r * 0.32, 0.0), Vec2::new(w, h));
+            let left_r =
+                Rect::from_center_size(center + Vec2::new(-r * 0.32, 0.0), Vec2::new(w, h));
+            let right_r =
+                Rect::from_center_size(center + Vec2::new(r * 0.32, 0.0), Vec2::new(w, h));
             painter.rect_filled(left_r, 1.5, color);
             painter.rect_filled(right_r, 1.5, color);
         }
@@ -137,14 +174,20 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             let tr = center + Vec2::new(r * 0.70, -r * 0.40);
             painter.line_segment([tl, center + Vec2::new(-r * 0.22, -r * 0.40)], stroke);
             painter.line_segment(
-                [center + Vec2::new(-r * 0.22, -r * 0.40), center + Vec2::new(r * 0.22, r * 0.40)],
+                [
+                    center + Vec2::new(-r * 0.22, -r * 0.40),
+                    center + Vec2::new(r * 0.22, r * 0.40),
+                ],
                 stroke,
             );
             painter.line_segment([center + Vec2::new(r * 0.22, r * 0.40), br], stroke);
 
             painter.line_segment([bl, center + Vec2::new(-r * 0.22, r * 0.40)], stroke);
             painter.line_segment(
-                [center + Vec2::new(-r * 0.22, r * 0.40), center + Vec2::new(r * 0.22, -r * 0.40)],
+                [
+                    center + Vec2::new(-r * 0.22, r * 0.40),
+                    center + Vec2::new(r * 0.22, -r * 0.40),
+                ],
                 stroke,
             );
             painter.line_segment([center + Vec2::new(r * 0.22, -r * 0.40), tr], stroke);
@@ -178,25 +221,7 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             }
         }
         VelvaIcon::Heart(filled) => {
-            let segs = [
-                (Vec2::new(0.0, 0.78), Vec2::new(-0.30, 0.56), Vec2::new(-0.96, 0.16), Vec2::new(-0.96, -0.26)),
-                (Vec2::new(-0.96, -0.26), Vec2::new(-0.96, -0.66), Vec2::new(-0.32, -0.82), Vec2::new(0.0, -0.40)),
-                (Vec2::new(0.0, -0.40), Vec2::new(0.32, -0.82), Vec2::new(0.96, -0.66), Vec2::new(0.96, -0.26)),
-                (Vec2::new(0.96, -0.26), Vec2::new(0.96, 0.16), Vec2::new(0.30, 0.56), Vec2::new(0.0, 0.78)),
-            ];
-            let steps_per_seg = 10usize;
-            let mut pts = Vec::with_capacity(segs.len() * steps_per_seg);
-            for (p0, c1, c2, p1) in segs {
-                for s in 0..steps_per_seg {
-                    let t = s as f32 / steps_per_seg as f32;
-                    let u = 1.0 - t;
-                    let v = p0 * (u * u * u)
-                        + c1 * (3.0 * u * u * t)
-                        + c2 * (3.0 * u * t * t)
-                        + p1 * (t * t * t);
-                    pts.push(center + v * (r * 0.92));
-                }
-            }
+            let pts = HEART_POINTS.map(|(x, y)| center + Vec2::new(x, y) * (r * 0.92));
             if filled {
                 let mut mesh = egui::Mesh::default();
                 mesh.colored_vertex(center + Vec2::new(0.0, 0.05 * r), color);
@@ -209,7 +234,7 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
                 }
                 painter.add(egui::Shape::mesh(mesh));
             } else {
-                painter.add(egui::Shape::closed_line(pts, stroke));
+                painter.add(egui::Shape::closed_line(pts.to_vec(), stroke));
             }
         }
         VelvaIcon::Volume(muted) => {
@@ -224,20 +249,32 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             painter.add(egui::Shape::convex_polygon(cone, color, Stroke::NONE));
             if muted {
                 painter.line_segment(
-                    [center + Vec2::new(r * 0.30, -r * 0.28), center + Vec2::new(r * 0.74, r * 0.28)],
+                    [
+                        center + Vec2::new(r * 0.30, -r * 0.28),
+                        center + Vec2::new(r * 0.74, r * 0.28),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
-                    [center + Vec2::new(r * 0.74, -r * 0.28), center + Vec2::new(r * 0.30, r * 0.28)],
+                    [
+                        center + Vec2::new(r * 0.74, -r * 0.28),
+                        center + Vec2::new(r * 0.30, r * 0.28),
+                    ],
                     stroke,
                 );
             } else {
                 painter.line_segment(
-                    [center + Vec2::new(r * 0.34, -r * 0.26), center + Vec2::new(r * 0.34, r * 0.26)],
+                    [
+                        center + Vec2::new(r * 0.34, -r * 0.26),
+                        center + Vec2::new(r * 0.34, r * 0.26),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
-                    [center + Vec2::new(r * 0.60, -r * 0.44), center + Vec2::new(r * 0.60, r * 0.44)],
+                    [
+                        center + Vec2::new(r * 0.60, -r * 0.44),
+                        center + Vec2::new(r * 0.60, r * 0.44),
+                    ],
                     stroke,
                 );
             }
@@ -245,16 +282,28 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         VelvaIcon::Devices => {
             let mon_w = r * 1.05;
             let mon_h = r * 0.72;
-            let mon_rect = Rect::from_center_size(center + Vec2::new(-r * 0.16, -r * 0.16), Vec2::new(mon_w, mon_h));
+            let mon_rect = Rect::from_center_size(
+                center + Vec2::new(-r * 0.16, -r * 0.16),
+                Vec2::new(mon_w, mon_h),
+            );
             painter.rect_stroke(mon_rect, 2.0, stroke, egui::StrokeKind::Inside);
             let stand_top = center + Vec2::new(-r * 0.16, -r * 0.16 + mon_h * 0.5);
             let stand_bot = stand_top + Vec2::new(0.0, r * 0.30);
             painter.line_segment([stand_top, stand_bot], stroke);
-            painter.line_segment([stand_bot + Vec2::new(-r * 0.28, 0.0), stand_bot + Vec2::new(r * 0.28, 0.0)], stroke);
+            painter.line_segment(
+                [
+                    stand_bot + Vec2::new(-r * 0.28, 0.0),
+                    stand_bot + Vec2::new(r * 0.28, 0.0),
+                ],
+                stroke,
+            );
 
             let ph_w = r * 0.44;
             let ph_h = r * 0.84;
-            let ph_rect = Rect::from_center_size(center + Vec2::new(r * 0.52, r * 0.14), Vec2::new(ph_w, ph_h));
+            let ph_rect = Rect::from_center_size(
+                center + Vec2::new(r * 0.52, r * 0.14),
+                Vec2::new(ph_w, ph_h),
+            );
             painter.rect_filled(ph_rect, 2.0, Color32::from_rgb(14, 14, 18));
             painter.rect_stroke(ph_rect, 2.0, stroke, egui::StrokeKind::Inside);
             painter.circle_filled(center + Vec2::new(r * 0.52, r * 0.46), 1.0, color);
@@ -282,7 +331,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             let knob_ys = [r * 0.18, -r * 0.28, r * 0.04];
             for (x, ky) in xs.iter().zip(knob_ys.iter()) {
                 painter.line_segment(
-                    [center + Vec2::new(*x, -r * 0.68), center + Vec2::new(*x, r * 0.68)],
+                    [
+                        center + Vec2::new(*x, -r * 0.68),
+                        center + Vec2::new(*x, r * 0.68),
+                    ],
                     stroke,
                 );
                 painter.circle_filled(center + Vec2::new(*x, *ky), (r * 0.20).max(2.0), color);
@@ -291,7 +343,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         VelvaIcon::Queue => {
             for dy in [-r * 0.44, 0.0, r * 0.44] {
                 painter.line_segment(
-                    [center + Vec2::new(-r * 0.62, dy), center + Vec2::new(r * 0.62, dy)],
+                    [
+                        center + Vec2::new(-r * 0.62, dy),
+                        center + Vec2::new(r * 0.62, dy),
+                    ],
                     stroke,
                 );
             }
@@ -313,7 +368,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         }
         VelvaIcon::Minimize => {
             painter.line_segment(
-                [center + Vec2::new(-r * 0.56, 0.0), center + Vec2::new(r * 0.56, 0.0)],
+                [
+                    center + Vec2::new(-r * 0.56, 0.0),
+                    center + Vec2::new(r * 0.56, 0.0),
+                ],
                 stroke,
             );
         }
@@ -337,8 +395,14 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         }
         VelvaIcon::Close => {
             let d = r * 0.52;
-            painter.line_segment([center + Vec2::new(-d, -d), center + Vec2::new(d, d)], stroke);
-            painter.line_segment([center + Vec2::new(d, -d), center + Vec2::new(-d, d)], stroke);
+            painter.line_segment(
+                [center + Vec2::new(-d, -d), center + Vec2::new(d, d)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(d, -d), center + Vec2::new(-d, d)],
+                stroke,
+            );
         }
         VelvaIcon::Waveform => {
             let bars = [
@@ -351,7 +415,10 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
             let bar_stroke = Stroke::new((size * 0.12).clamp(1.4, 2.4), color);
             for (dx, half_h) in bars {
                 painter.line_segment(
-                    [center + Vec2::new(dx, -half_h), center + Vec2::new(dx, half_h)],
+                    [
+                        center + Vec2::new(dx, -half_h),
+                        center + Vec2::new(dx, half_h),
+                    ],
                     bar_stroke,
                 );
             }
@@ -386,16 +453,28 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         }
         VelvaIcon::Plus => {
             let d = r * 0.56;
-            painter.line_segment([center + Vec2::new(-d, 0.0), center + Vec2::new(d, 0.0)], stroke);
-            painter.line_segment([center + Vec2::new(0.0, -d), center + Vec2::new(0.0, d)], stroke);
-        }
-        VelvaIcon::Trash => {
             painter.line_segment(
-                [center + Vec2::new(-r * 0.58, -r * 0.44), center + Vec2::new(r * 0.58, -r * 0.44)],
+                [center + Vec2::new(-d, 0.0), center + Vec2::new(d, 0.0)],
                 stroke,
             );
             painter.line_segment(
-                [center + Vec2::new(-r * 0.22, -r * 0.66), center + Vec2::new(r * 0.22, -r * 0.66)],
+                [center + Vec2::new(0.0, -d), center + Vec2::new(0.0, d)],
+                stroke,
+            );
+        }
+        VelvaIcon::Trash => {
+            painter.line_segment(
+                [
+                    center + Vec2::new(-r * 0.58, -r * 0.44),
+                    center + Vec2::new(r * 0.58, -r * 0.44),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + Vec2::new(-r * 0.22, -r * 0.66),
+                    center + Vec2::new(r * 0.22, -r * 0.66),
+                ],
                 stroke,
             );
             let body = Rect::from_min_max(
@@ -420,8 +499,16 @@ pub fn paint_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: VelvaI
         }
         VelvaIcon::Sync => {
             painter.circle_stroke(center, r * 0.58, stroke);
-            painter.circle_filled(center + Vec2::new(r * 0.58, 0.0), (r * 0.16).max(1.8), color);
-            painter.circle_filled(center + Vec2::new(-r * 0.58, 0.0), (r * 0.16).max(1.8), color);
+            painter.circle_filled(
+                center + Vec2::new(r * 0.58, 0.0),
+                (r * 0.16).max(1.8),
+                color,
+            );
+            painter.circle_filled(
+                center + Vec2::new(-r * 0.58, 0.0),
+                (r * 0.16).max(1.8),
+                color,
+            );
         }
     }
 }

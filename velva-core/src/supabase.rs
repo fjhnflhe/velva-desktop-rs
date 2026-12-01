@@ -240,7 +240,9 @@ impl VelvaSupabaseClient {
         }
 
         let body = resp.json::<AuthResponse>().await?;
-        let access_token = body.access_token.ok_or(VelvaSupabaseError::MissingSession)?;
+        let access_token = body
+            .access_token
+            .ok_or(VelvaSupabaseError::MissingSession)?;
         let user = body.user.ok_or(VelvaSupabaseError::MissingSession)?;
 
         Ok(VelvaSession {
@@ -257,6 +259,7 @@ impl VelvaSupabaseClient {
             playlists: snapshot.playlists.iter().take(50).cloned().collect(),
             history: snapshot.history.iter().take(100).cloned().collect(),
             transitions: snapshot.transitions.iter().take(100).cloned().collect(),
+            track_mixes: snapshot.track_mixes.clone(),
             taste_profile: snapshot.taste_profile.clone(),
             updated_at: snapshot.updated_at,
         };

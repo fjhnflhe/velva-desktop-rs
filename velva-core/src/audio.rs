@@ -170,7 +170,8 @@ struct VelvaSymphoniaSource {
 impl VelvaSymphoniaSource {
     fn from_bytes(bytes: Vec<u8>, mime_hint: Option<&str>) -> Result<Self, VelvaAudioError> {
         let cursor = Cursor::new(bytes);
-        let mss = MediaSourceStream::new(Box::new(cursor) as Box<dyn MediaSource>, Default::default());
+        let mss =
+            MediaSourceStream::new(Box::new(cursor) as Box<dyn MediaSource>, Default::default());
 
         let mut hint = Hint::new();
         if let Some(mime) = mime_hint {
@@ -215,13 +216,14 @@ impl VelvaSymphoniaSource {
 
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
-        let total_duration = codec_params
-            .n_frames
-            .zip(codec_params.time_base)
-            .map(|(frames, tb)| {
-                let t = tb.calc_time(frames);
-                Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac)
-            });
+        let total_duration =
+            codec_params
+                .n_frames
+                .zip(codec_params.time_base)
+                .map(|(frames, tb)| {
+                    let t = tb.calc_time(frames);
+                    Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac)
+                });
 
         let mut decoder = symphonia::default::get_codecs()
             .make(&codec_params, &DecoderOptions::default())
@@ -267,7 +269,9 @@ impl VelvaSymphoniaSource {
                     continue;
                 }
                 Err(e) => {
-                    return Err(VelvaAudioError::Decode(format!("Initial decode failed: {e}")));
+                    return Err(VelvaAudioError::Decode(format!(
+                        "Initial decode failed: {e}"
+                    )));
                 }
             }
         }
@@ -377,7 +381,8 @@ impl Source for VelvaSymphoniaSource {
                         self.buffer = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
                     }
                     self.buffer.copy_interleaved_ref(decoded);
-                    self.current_frame_offset = (samples_to_pass as usize * channels).min(self.buffer.len());
+                    self.current_frame_offset =
+                        (samples_to_pass as usize * channels).min(self.buffer.len());
                     return Ok(());
                 }
             } else {
@@ -484,7 +489,10 @@ struct VelvaEqSource<S> {
     eq_gains: Arc<Mutex<[f32; 5]>>,
     eq_version: Arc<AtomicU64>,
     spectrum_atomics: Arc<[AtomicU32; 3]>,
+    spectrum_enabled: Arc<std::sync::atomic::AtomicBool>,
     lpf_cutoff_bits: Arc<AtomicU32>,
+    cached_lpf_cutoff_bits: u32,
+    lpf_alpha: f32,
     norm_gain: f32,
     lpf_state: [f32; 4],
     tracker: OnePoleBandTracker,
@@ -502,6 +510,7 @@ impl<S: Source<Item = i16>> VelvaEqSource<S> {
         eq_gains: Arc<Mutex<[f32; 5]>>,
         eq_version: Arc<AtomicU64>,
         spectrum_atomics: Arc<[AtomicU32; 3]>,
+        spectrum_enabled: Arc<std::sync::atomic::AtomicBool>,
         lpf_cutoff_bits: Arc<AtomicU32>,
         norm_gain: f32,
     ) -> Self {
@@ -512,7 +521,10 @@ impl<S: Source<Item = i16>> VelvaEqSource<S> {
             eq_gains,
             eq_version,
             spectrum_atomics,
+            spectrum_enabled,
             lpf_cutoff_bits,
+            cached_lpf_cutoff_bits: u32::MAX,
+            lpf_alpha: 1.0,
             norm_gain,
             lpf_state: [0.0; 4],
             tracker: OnePoleBandTracker::default(),
@@ -542,7 +554,12 @@ impl<S: Source<Item = i16>> VelvaEqSource<S> {
         if !self.bypass {
             for ch_filters in &mut self.filters {
                 for (band_idx, filter) in ch_filters.iter_mut().enumerate() {
-                    filter.set_peaking(rate as f32, VELVA_EQ_BAND_FREQS[band_idx], 1.0, gains[band_idx]);
+                    filter.set_peaking(
+                        rate as f32,
+                        VELVA_EQ_BAND_FREQS[band_idx],
+                        1.0,
+                        gains[band_idx],
+                    );
                 }
             }
         }
@@ -567,6 +584,17 @@ impl<S: Source<Item = i16>> Iterator for VelvaEqSource<S> {
         let ch = self.channel_idx % ch_count;
         self.channel_idx = (self.channel_idx + 1) % ch_count;
 
+        let cutoff_bits = self.lpf_cutoff_bits.load(Ordering::Relaxed);
+        let cutoff = f32::from_bits(cutoff_bits);
+        let spectrum_enabled = self.spectrum_enabled.load(Ordering::Relaxed);
+        if self.bypass
+            && (self.norm_gain - 1.0).abs() < 0.01
+            && cutoff >= 18_500.0
+            && !spectrum_enabled
+        {
+            return Some(sample);
+        }
+
         let mut x = (sample as f32 / 32768.0) * self.norm_gain;
         if !self.bypass {
             for f in &mut self.filters[ch] {
@@ -575,30 +603,28 @@ impl<S: Source<Item = i16>> Iterator for VelvaEqSource<S> {
         }
 
         // Filtro pasa-bajos dinámico Zero-Lock para Club Mix DJ Crossfade
-        let cutoff = f32::from_bits(self.lpf_cutoff_bits.load(Ordering::Relaxed));
         if cutoff < 18_500.0 {
-            let sr = self.cached_rate.max(8000) as f32;
-            let rc = 1.0 / (std::f32::consts::TAU * cutoff.max(120.0));
-            let dt = 1.0 / sr;
-            let alpha = (dt / (rc + dt)).clamp(0.005, 1.0);
+            if cutoff_bits != self.cached_lpf_cutoff_bits {
+                let sr = self.cached_rate.max(8000) as f32;
+                let rc = 1.0 / (std::f32::consts::TAU * cutoff.max(120.0));
+                let dt = 1.0 / sr;
+                self.lpf_alpha = (dt / (rc + dt)).clamp(0.005, 1.0);
+                self.cached_lpf_cutoff_bits = cutoff_bits;
+            }
             let slot = ch.min(3);
-            self.lpf_state[slot] += alpha * (x - self.lpf_state[slot]);
+            self.lpf_state[slot] += self.lpf_alpha * (x - self.lpf_state[slot]);
             x = self.lpf_state[slot];
         }
 
-        // Zero-lock envelope follower en el canal 0; publica a AtomicU32 cada 256 muestras
-        if ch == 0 {
+        // Zero-lock envelope follower en el canal 0; publica a AtomicU32 cada 1024 muestras
+        if spectrum_enabled && ch == 0 {
             let (b, m, h) = self.tracker.process(x);
             self.sample_tick = self.sample_tick.wrapping_add(1);
-            if (self.sample_tick & 255) == 0 {
+            if (self.sample_tick & 1023) == 0 {
                 self.spectrum_atomics[0].store(b.to_bits(), Ordering::Relaxed);
                 self.spectrum_atomics[1].store(m.to_bits(), Ordering::Relaxed);
                 self.spectrum_atomics[2].store(h.to_bits(), Ordering::Relaxed);
             }
-        }
-
-        if self.bypass && (self.norm_gain - 1.0).abs() < 0.01 && cutoff >= 18_500.0 {
-            return Some(sample);
         }
 
         // Soft limiter suave para evitar clipping con EQ o Normalización LUFS
@@ -667,6 +693,7 @@ pub struct VelvaAudioEngine {
     eq_gains: Arc<Mutex<[f32; 5]>>,
     eq_version: Arc<AtomicU64>,
     spectrum_atomics: Arc<[AtomicU32; 3]>,
+    spectrum_enabled: Arc<std::sync::atomic::AtomicBool>,
     crossfade_gen: Arc<AtomicU64>,
     http: Client,
 }
@@ -730,6 +757,7 @@ impl VelvaAudioEngine {
                 AtomicU32::new(0.0_f32.to_bits()),
                 AtomicU32::new(0.0_f32.to_bits()),
             ]),
+            spectrum_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             crossfade_gen: Arc::new(AtomicU64::new(0)),
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(10))
@@ -773,6 +801,10 @@ impl VelvaAudioEngine {
     pub fn spectrum_energy(&self) -> (f32, f32, f32) {
         if self.status() != VelvaPlaybackStatus::Playing {
             return (0.0, 0.0, 0.0);
+        }
+
+        pub fn set_spectrum_enabled(&self, enabled: bool) {
+            self.spectrum_enabled.store(enabled, Ordering::Relaxed);
         }
         let b = f32::from_bits(self.spectrum_atomics[0].load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let m = f32::from_bits(self.spectrum_atomics[1].load(Ordering::Relaxed)).clamp(0.0, 1.0);
@@ -972,7 +1004,10 @@ impl VelvaAudioEngine {
                 return Err(e);
             }
         };
-        let detected_dur_ms = source.total_duration().map(|d| d.as_millis() as u64).unwrap_or(0);
+        let detected_dur_ms = source
+            .total_duration()
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
 
         let new_sink =
             Sink::try_new(handle).map_err(|e| VelvaAudioError::OutputInit(e.to_string()))?;
@@ -1033,13 +1068,18 @@ impl VelvaAudioEngine {
             (xfade_secs * 1000.0).round() as u64
         };
 
-        new_sink.set_volume(if has_active_old && xfade_ms > 0 { 0.001 } else { vol });
+        new_sink.set_volume(if has_active_old && xfade_ms > 0 {
+            0.001
+        } else {
+            vol
+        });
         new_sink.set_speed(spd);
         let eq_source = VelvaEqSource::new(
             source,
             self.eq_gains.clone(),
             self.eq_version.clone(),
             self.spectrum_atomics.clone(),
+            self.spectrum_enabled.clone(),
             new_lpf,
             norm_gain,
         );
@@ -1092,7 +1132,11 @@ impl VelvaAudioEngine {
 
         if let Ok(mut st) = self.state.lock() {
             st.status = VelvaPlaybackStatus::Playing;
-            let mut dur = st.current_track.as_ref().map(|t| t.duration_ms).unwrap_or(0);
+            let mut dur = st
+                .current_track
+                .as_ref()
+                .map(|t| t.duration_ms)
+                .unwrap_or(0);
             if detected_dur_ms > 0 {
                 if let Some(cur) = st.current_track.as_mut() {
                     if cur.duration_ms == 0 {

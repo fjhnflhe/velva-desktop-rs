@@ -80,7 +80,11 @@ impl VelvaLyricsEngine {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache")))?;
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })?;
         Some(base.join("velva").join("lyrics_cache"))
     }
 
@@ -323,8 +327,7 @@ impl VelvaLyricsEngine {
                         .get(2)
                         .and_then(|m| m.as_str().parse::<i64>().ok())
                         .unwrap_or(0);
-                    let w_ms_frac =
-                        Self::parse_fraction_ms(caps.get(3).map(|m| m.as_str())) as i64;
+                    let w_ms_frac = Self::parse_fraction_ms(caps.get(3).map(|m| m.as_str())) as i64;
                     let word_start_ms =
                         ((w_mins * 60 + w_secs) * 1000 + w_ms_frac - lrc_offset_ms).max(0) as u64;
 
@@ -395,7 +398,10 @@ impl VelvaLyricsEngine {
 
         for i in 0..result.len() {
             let dur = if i + 1 < result.len() {
-                result[i + 1].time_ms.saturating_sub(result[i].time_ms).max(500)
+                result[i + 1]
+                    .time_ms
+                    .saturating_sub(result[i].time_ms)
+                    .max(500)
             } else {
                 4000
             };
@@ -520,8 +526,10 @@ impl VelvaLyricsEngine {
                     state.active_word_index = active_w_idx;
                     if active_w_idx >= 0 {
                         let active_word = &words[active_w_idx as usize];
-                        let word_dur =
-                            active_word.end_ms.saturating_sub(active_word.time_ms).max(1);
+                        let word_dur = active_word
+                            .end_ms
+                            .saturating_sub(active_word.time_ms)
+                            .max(1);
                         let word_elapsed = effective_ms.saturating_sub(active_word.time_ms);
                         state.word_progress =
                             (word_elapsed as f64 / word_dur as f64).clamp(0.0, 1.0);
@@ -569,7 +577,10 @@ impl VelvaLyricsEngine {
                 !name.is_empty()
                     && !matches!(
                         name.to_lowercase().as_str(),
-                        "archivo local" | "youtube music" | "unknown artist" | "artista desconocido"
+                        "archivo local"
+                            | "youtube music"
+                            | "unknown artist"
+                            | "artista desconocido"
                     )
             })
             .collect();
@@ -612,7 +623,10 @@ impl VelvaLyricsEngine {
                 urlencoding::encode(&artist)
             )
         } else {
-            format!("https://lrclib.net/api/search?q={}", urlencoding::encode(title))
+            format!(
+                "https://lrclib.net/api/search?q={}",
+                urlencoding::encode(title)
+            )
         };
 
         let resp = http

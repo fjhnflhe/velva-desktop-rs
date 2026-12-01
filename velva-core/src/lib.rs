@@ -10,9 +10,7 @@ pub use audio::{
     snap_playback_speed, VelvaAudioEngine, VelvaAudioError, VelvaEqPreset, VelvaMixCurve,
     SUPPORTED_PLAYBACK_SPEEDS, VELVA_EQ_BAND_FREQS, VELVA_EQ_BAND_LABELS,
 };
-pub use catalog::{
-    VelvaCatalogClient, VelvaCatalogError, VelvaResolvedStream, VelvaStreamSource,
-};
+pub use catalog::{VelvaCatalogClient, VelvaCatalogError, VelvaResolvedStream, VelvaStreamSource};
 pub use intelligence::{
     normalize_track_title, VelvaRecommendationEngine, VelvaSeedArtist, VelvaTasteProfile,
     VELVA_TASTE_LAMBDA,

@@ -12,12 +12,14 @@ use crate::config::VelvaDesktopConfig;
 
 const VELVA_LOGO_BYTES: &[u8] = include_bytes!("../assets/velva_logo.jpg");
 pub const AMBIENT_CROSSFADE_MS: u64 = 800;
-const MAX_CACHED_THUMBS: usize = 96;
-const MAX_CACHED_FULL: usize = 8;
+const MAX_CACHED_THUMBS: usize = 192;
+const MAX_CACHED_FULL: usize = 4;
 
 pub fn load_velva_window_icon() -> Option<IconData> {
     let img = image::load_from_memory(VELVA_LOGO_BYTES).ok()?;
-    let resized = img.resize_to_fill(128, 128, FilterType::Lanczos3).to_rgba8();
+    let resized = img
+        .resize_to_fill(128, 128, FilterType::Lanczos3)
+        .to_rgba8();
     let (width, height) = resized.dimensions();
     Some(IconData {
         rgba: resized.into_raw(),
@@ -201,11 +203,8 @@ impl VelvaMediaCache {
                     }
                     let tex =
                         ctx.load_texture(format!("cover_{url}"), cover_img, TextureOptions::LINEAR);
-                    let blur_tex = ctx.load_texture(
-                        format!("kawarp_{url}"),
-                        blur_img,
-                        TextureOptions::LINEAR,
-                    );
+                    let blur_tex =
+                        ctx.load_texture(format!("kawarp_{url}"), blur_img, TextureOptions::LINEAR);
                     let entry = CachedCover {
                         texture: tex,
                         kawarp_blur: blur_tex,
@@ -240,8 +239,12 @@ impl VelvaMediaCache {
         if clean.is_empty() {
             return None;
         }
-        if let Some(tex) = self.thumbs.get(clean) {
-            return Some(tex.clone());
+        if let Some(tex) = self.thumbs.get(clean).cloned() {
+            if let Some(pos) = self.thumb_order.iter().position(|key| key == clean) {
+                self.thumb_order.remove(pos);
+            }
+            self.thumb_order.push_back(clean.to_string());
+            return Some(tex);
         }
         if let Some(full) = self.full_covers.get(clean) {
             return Some(full.texture.clone());
@@ -474,14 +477,14 @@ async fn fetch_bytes_with_disk_cache(
     fallback_url: &str,
     cache_prefix: &str,
 ) -> Option<Vec<u8>> {
-    let cache_path = cover_cache_dir().map(|d| d.join(format!("{cache_prefix}_{}.img", fnv1a_hex(primary_url))));
+    let cache_path =
+        cover_cache_dir().map(|d| d.join(format!("{cache_prefix}_{}.img", fnv1a_hex(primary_url))));
 
     if let Some(ref path) = cache_path {
         let p = path.clone();
-        if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || {
-            std::fs::read(&p).ok().filter(|b| b.len() > 64)
-        })
-        .await
+        if let Ok(Some(bytes)) =
+            tokio::task::spawn_blocking(move || std::fs::read(&p).ok().filter(|b| b.len() > 64))
+                .await
         {
             return Some(bytes);
         }
@@ -533,9 +536,14 @@ async fn fetch_and_decode_thumb(http: &Client, url: &str) -> Option<ColorImage> 
     let bytes = fetch_bytes_with_disk_cache(http, &target, &fallback, "t").await?;
     tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes).ok()?;
-        let resized = img.resize_to_fill(128, 128, FilterType::Triangle).to_rgba8();
+        let resized = img
+            .resize_to_fill(128, 128, FilterType::Triangle)
+            .to_rgba8();
         let (w, h) = resized.dimensions();
-        Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &resized))
+        Some(ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize],
+            &resized,
+        ))
     })
     .await
     .ok()
@@ -555,14 +563,18 @@ async fn fetch_and_decode_full(
     let bytes = fetch_bytes_with_disk_cache(http, &target, &fallback, "f").await?;
     tokio::task::spawn_blocking(move || {
         let img = image::load_from_memory(&bytes).ok()?;
-        let main_rgba = img.resize_to_fill(420, 420, FilterType::Lanczos3).to_rgba8();
+        let main_rgba = img
+            .resize_to_fill(420, 420, FilterType::Lanczos3)
+            .to_rgba8();
         let (mw, mh) = main_rgba.dimensions();
         let cover_img = ColorImage::from_rgba_unmultiplied([mw as usize, mh as usize], &main_rgba);
 
         // Fondo esmerilado vivo de carátula con oscurecimiento adaptativo para portadas blancas/pastel (luma máx ~0.55)
-        let mut frosted = img.resize_to_fill(160, 160, FilterType::Triangle).to_rgba8();
+        let mut frosted = img
+            .resize_to_fill(160, 160, FilterType::Triangle)
+            .to_rgba8();
         let (dominant_color, secondary_color) = extract_palette_colors(&frosted);
-        saturate_in_place(&mut frosted, 1.42);
+        saturate_in_place(&mut frosted, 1.28);
         let mut total_luma = 0.0_f64;
         let px_count = (frosted.width() * frosted.height()).max(1) as f64;
         for px in frosted.pixels() {
@@ -570,26 +582,17 @@ async fn fetch_and_decode_full(
             total_luma += l;
         }
         let avg_luma = (total_luma / px_count) as f32;
-        let adaptive_dim = if avg_luma > 0.38 {
-            (0.38 / avg_luma).clamp(0.42, 0.86)
+        let adaptive_dim = if avg_luma > 0.65 {
+            (0.90 - ((avg_luma - 0.65) / 0.35) * 0.18).clamp(0.72, 0.90)
         } else {
-            0.92
+            0.92_f32
         };
         for px in frosted.pixels_mut() {
-            let r = px[0] as f32 * adaptive_dim;
-            let g = px[1] as f32 * adaptive_dim;
-            let b = px[2] as f32 * adaptive_dim;
-            let luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-            let hl_scale = if luma > 0.38 {
-                (0.38 + (luma - 0.38) * 0.25).min(0.55) / luma.max(0.001)
-            } else {
-                1.0
-            };
-            px[0] = (r * hl_scale).clamp(0.0, 255.0) as u8;
-            px[1] = (g * hl_scale).clamp(0.0, 255.0) as u8;
-            px[2] = (b * hl_scale).clamp(0.0, 255.0) as u8;
+            px[0] = (px[0] as f32 * adaptive_dim).clamp(0.0, 255.0) as u8;
+            px[1] = (px[1] as f32 * adaptive_dim).clamp(0.0, 255.0) as u8;
+            px[2] = (px[2] as f32 * adaptive_dim).clamp(0.0, 255.0) as u8;
         }
-        let blurred = fast_frosted_blur(&frosted, 8);
+        let blurred = fast_frosted_blur(&frosted, 12);
         let blur_img = ColorImage::from_rgba_unmultiplied([160, 160], &blurred);
 
         Some((cover_img, blur_img, dominant_color, secondary_color))

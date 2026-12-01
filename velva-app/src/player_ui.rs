@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::text::{LayoutJob, TextFormat};
@@ -5,9 +6,10 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
     TextureHandle, Ui, Vec2,
 };
+use velva_core::models::VelvaTrackMix;
 use velva_core::{
-    VelvaLyricsEngine, VelvaParsedLyrics, VelvaPlaybackState, VelvaPlaybackStatus,
-    VelvaRepeatMode, VelvaTrack, SUPPORTED_PLAYBACK_SPEEDS,
+    VelvaLyricsEngine, VelvaParsedLyrics, VelvaPlaybackState, VelvaPlaybackStatus, VelvaRepeatMode,
+    VelvaTrack, SUPPORTED_PLAYBACK_SPEEDS,
 };
 
 use crate::config::AccentTintMode;
@@ -39,7 +41,21 @@ pub enum PlayerAction {
         target_device_name: String,
         target_peer: Option<String>,
     },
+    EditTrackMix(VelvaTrack, VelvaTrack),
 }
+
+pub fn paint_cover_halo(ui: &Ui, cover_rect: Rect, blur_tex: &TextureHandle) {
+    let halo_rect = cover_rect.expand(18.0);
+    egui::Image::from_texture((blur_tex.id(), halo_rect.size()))
+        .uv(crate::theme::cover_uv_rect(
+            blur_tex.size_vec2(),
+            halo_rect.size(),
+        ))
+        .corner_radius(CornerRadius::same(24))
+        .tint(Color32::from_white_alpha(68))
+        .paint_at(ui, halo_rect);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverSizePreset {
     Small,
@@ -84,6 +100,9 @@ pub struct PlayerUiState {
     pub manual_scroll_blend: f32,
     pub last_mini_cover_rect: Option<Rect>,
     pub last_fs_cover_rect: Option<Rect>,
+    pub cached_line_heights: Vec<f32>,
+    pub cached_heights_width: f32,
+    cached_title_galley: Option<(String, u32, u32, Arc<egui::Galley>)>,
 }
 
 impl Default for PlayerUiState {
@@ -107,6 +126,9 @@ impl Default for PlayerUiState {
             manual_scroll_blend: 0.0,
             last_mini_cover_rect: None,
             last_fs_cover_rect: None,
+            cached_line_heights: Vec::new(),
+            cached_heights_width: 0.0,
+            cached_title_galley: None,
         }
     }
 }
@@ -118,6 +140,9 @@ impl PlayerUiState {
         self.target_lyrics_scroll_y = 0.0;
         self.manual_scroll_until = None;
         self.last_lyrics_viewport = Vec2::ZERO;
+        self.cached_line_heights.clear();
+        self.cached_heights_width = 0.0;
+        self.cached_title_galley = None;
         self.smooth_active_line = -1.0;
         self.manual_scroll_blend = 0.0;
     }
@@ -198,18 +223,20 @@ pub fn render_devices_popover(
     actions: &mut Vec<PlayerAction>,
 ) -> bool {
     let pop_w = 280.0_f32;
-    let pop_h = 224.0_f32;
+    let pop_h = 168.0_f32;
     let pop_x = (anchor_rect.center().x - pop_w * 0.5)
         .clamp(area_rect.left() + 12.0, area_rect.right() - pop_w - 12.0);
     let pop_rect = Rect::from_min_size(
         Pos2::new(pop_x, anchor_rect.top() - pop_h - 10.0),
         Vec2::new(pop_w, pop_h),
     );
+    let mut transferred = false;
 
     egui::Area::new(egui::Id::new("velva_devices_popover"))
         .order(egui::Order::Foreground)
         .fixed_pos(pop_rect.min)
         .show(ui.ctx(), |ui| {
+            ui.set_opacity(1.0);
             VelvaTheme::elevated_modal_frame()
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -258,8 +285,14 @@ pub fn render_devices_popover(
                                             .strong()
                                             .color(VelvaTheme::TEXT_PRIMARY),
                                     );
-                                    let sub = if is_pc_playing { "En reproducción" } else { "Activo" };
-                                    ui.label(RichText::new(sub).size(11.5).color(VelvaTheme::TEXT_MUTED));
+                                    let sub = if is_pc_playing {
+                                        "En reproducción"
+                                    } else {
+                                        "Activo"
+                                    };
+                                    ui.label(
+                                        RichText::new(sub).size(11.5).color(VelvaTheme::TEXT_MUTED),
+                                    );
                                 });
                             });
                         });
@@ -267,124 +300,100 @@ pub fn render_devices_popover(
                     ui.add_space(6.0);
 
                     // 2. Móvil HarmonyOS
-                    if let Some(remote) = remote_state {
-                        let dev_name = if remote.device_name.trim().is_empty() {
-                            "Velva HarmonyOS".to_string()
-                        } else {
-                            remote.device_name.clone()
-                        };
-                        let is_remote_playing = remote.is_playing;
-
-                        let resp = egui::Frame::new()
-                            .fill(VelvaTheme::FILL_DEFAULT)
-                            .stroke(Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let dot_col = if is_remote_playing {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else {
-                                        Color32::from_rgb(138, 162, 255)
-                                    };
-                                    ui.painter().circle_filled(
-                                        Pos2::new(ui.cursor().min.x + 6.0, ui.cursor().min.y + 16.0),
-                                        4.0,
-                                        dot_col,
-                                    );
-                                    ui.add_space(14.0);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(&dev_name)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(VelvaTheme::TEXT_PRIMARY),
-                                        );
-                                        let sub = if is_remote_playing {
-                                            "En reproducción"
-                                        } else {
-                                            "Toca para transferir aquí"
-                                        };
-                                        ui.label(RichText::new(sub).size(11.5).color(VelvaTheme::TEXT_SECONDARY));
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (arr_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                        paint_icon(
-                                            ui.painter(),
-                                            arr_r.center(),
-                                            12.0,
-                                            VelvaIcon::Play,
-                                            VelvaTheme::ACCENT_PRIMARY,
-                                        );
-                                    });
-                                });
-                            })
-                            .response
-                            .interact(Sense::click());
-
-                        if resp.on_hover_text("Transferir reproducción al móvil").clicked() {
-                            actions.push(PlayerAction::TransferPlaybackToDevice {
-                                target_device_id: remote.device_id.clone(),
-                                target_device_name: dev_name,
-                                target_peer: lan_peer.map(str::to_string),
-                            });
-                        }
+                    let connected = remote_state.is_some()
+                        || lan_peer.filter(|peer| !peer.trim().is_empty()).is_some();
+                    let dev_name = remote_state
+                        .map(|remote| remote.device_name.as_str())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("Velva HarmonyOS");
+                    let is_remote_playing = remote_state
+                        .map(|remote| remote.is_playing)
+                        .unwrap_or(false);
+                    let subtitle = if is_remote_playing {
+                        "En reproducción"
+                    } else if connected {
+                        "Conectado · Toca para transferir aquí"
                     } else {
-                        egui::Frame::new()
-                            .fill(VelvaTheme::FILL_SUBTLE)
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Abre Velva en tu móvil HarmonyOS para transferir")
-                                        .size(11.5)
-                                        .color(VelvaTheme::TEXT_MUTED),
-                                );
-                            });
-                    }
+                        "Sin conexión — abre Velva en el móvil para transferir"
+                    };
+                    let (card_rect, response) =
+                        ui.allocate_exact_size(Vec2::new(pop_w - 28.0, 54.0), Sense::click());
+                    let card_fill = if connected {
+                        VelvaTheme::FILL_DEFAULT
+                    } else {
+                        VelvaTheme::FILL_SUBTLE
+                    };
+                    ui.painter().rect(
+                        card_rect,
+                        CornerRadius::same(12),
+                        card_fill,
+                        Stroke::new(1.0_f32, VelvaTheme::GLASS_BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().circle_filled(
+                        Pos2::new(card_rect.left() + 15.0, card_rect.center().y),
+                        4.0,
+                        if connected {
+                            Color32::from_rgb(0x34, 0xD3, 0x99)
+                        } else {
+                            VelvaTheme::TEXT_MUTED
+                        },
+                    );
+                    ui.painter().text(
+                        Pos2::new(card_rect.left() + 28.0, card_rect.center().y - 8.0),
+                        egui::Align2::LEFT_CENTER,
+                        dev_name,
+                        FontId::proportional(13.0),
+                        VelvaTheme::TEXT_PRIMARY,
+                    );
+                    ui.painter().text(
+                        Pos2::new(card_rect.left() + 28.0, card_rect.center().y + 10.0),
+                        egui::Align2::LEFT_CENTER,
+                        subtitle,
+                        FontId::proportional(10.5),
+                        VelvaTheme::TEXT_SECONDARY,
+                    );
+                    let button_rect = Rect::from_center_size(
+                        Pos2::new(card_rect.right() - 42.0, card_rect.center().y),
+                        Vec2::new(68.0, 26.0),
+                    );
+                    ui.painter().rect_filled(
+                        button_rect,
+                        CornerRadius::same(13),
+                        if connected {
+                            VelvaTheme::ACCENT_PRIMARY
+                        } else {
+                            VelvaTheme::FILL_SUBTLE
+                        },
+                    );
+                    ui.painter().text(
+                        button_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Transferir",
+                        FontId::proportional(10.5),
+                        if connected {
+                            Color32::BLACK
+                        } else {
+                            VelvaTheme::TEXT_MUTED
+                        },
+                    );
 
-                    if let Some(peer) = lan_peer.filter(|peer| !peer.trim().is_empty()) {
-                        ui.add_space(6.0);
-                        let response = egui::Frame::new()
-                            .fill(VelvaTheme::FILL_SUBTLE)
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("Peer LAN: {peer}"))
-                                                .size(11.5)
-                                                .strong()
-                                                .color(VelvaTheme::TEXT_PRIMARY),
-                                        );
-                                        ui.label(
-                                            RichText::new("Transferir reproducción")
-                                                .size(10.5)
-                                                .color(VelvaTheme::TEXT_SECONDARY),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new("Transferir")
-                                                .size(10.5)
-                                                .color(VelvaTheme::ACCENT_PRIMARY),
-                                        );
-                                    });
-                                });
-                            })
-                            .response
-                            .interact(Sense::click());
-                        if response.clicked() {
-                            actions.push(PlayerAction::TransferPlaybackToDevice {
-                                target_device_id: String::new(),
-                                target_device_name: format!("Peer LAN ({peer})"),
-                                target_peer: Some(peer.to_string()),
-                            });
-                        }
+                    if connected && response.clicked() {
+                        actions.push(PlayerAction::TransferPlaybackToDevice {
+                            target_device_id: remote_state
+                                .map(|remote| remote.device_id.clone())
+                                .unwrap_or_else(|| "velva-harmony-lan".to_string()),
+                            target_device_name: dev_name.to_string(),
+                            target_peer: lan_peer.map(str::to_string),
+                        });
+                        transferred = true;
                     }
                 });
         });
+
+    if transferred {
+        return true;
+    }
 
     ui.input(|i| {
         i.pointer.any_pressed()
@@ -422,7 +431,11 @@ pub fn render_mini_player_dock(
         return;
     };
 
-    let (bass, mid, _high) = if power_saver { (0.0, 0.0, 0.0) } else { spectrum };
+    let (_bass, _mid, _high) = if power_saver {
+        (0.0, 0.0, 0.0)
+    } else {
+        spectrum
+    };
     let width = (area_rect.width() - 48.0).clamp(320.0, 480.0);
     let height = 54.0_f32;
     let bottom_offset = 14.0_f32;
@@ -459,8 +472,9 @@ pub fn render_mini_player_dock(
     if player_state
         .dock_press_spring
         .step(target_scale, dt, power_saver)
+        && !ui.input(|i| i.viewport().minimized.unwrap_or(false))
     {
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
     let dock_rect = Rect::from_center_size(
         base_dock_rect.center(),
@@ -481,45 +495,15 @@ pub fn render_mini_player_dock(
 
     let _ = frosted_blur_tex;
     let accent_col = VelvaTheme::vibrant_accent_color(dom_color);
-    // Resplandor exterior de doble caída (núcleo 6px + atmósfera 22px que late con bass * 0.35)
-    if !power_saver {
-        crate::theme::paint_feathered_rounded_rect(
-            painter,
-            dock_rect,
-            27.0,
-            20.0 + bass * 8.0,
-            accent_col,
-            0.46 + bass * 0.35,
-        );
-    }
-
-    let dock_fill = if power_saver {
-        VelvaTheme::GLASS_DOCK_SOLID
-    } else {
-        VelvaTheme::GLASS_DOCK
-    };
+    let dock_fill = Color32::from_rgba_unmultiplied(14, 16, 22, 215);
     painter.rect_filled(dock_rect, CornerRadius::same(27), dock_fill);
 
-    if !power_saver {
-        let pulse_a = (36.0 + bass * 28.0).clamp(24.0, 72.0) as u8;
-        let tl = Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), pulse_a);
-        let bl = Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), pulse_a.saturating_sub(10));
-        let tr = Color32::from_rgba_unmultiplied(12, 15, 24, 185);
-        let br = Color32::from_rgba_unmultiplied(10, 12, 20, 210);
-        crate::theme::paint_rounded_gradient_rect(painter, dock_rect, 27.0, tl, tr, br, bl);
-    }
-
-    let border_alpha = (108.0 + (bass * 0.65 + mid * 0.35) * 95.0).clamp(95.0, 215.0) as u8;
-    let border_col = Color32::from_rgba_unmultiplied(
-        accent_col.r(),
-        accent_col.g(),
-        accent_col.b(),
-        border_alpha,
-    );
+    let border_col =
+        Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 65);
     ui.painter().rect_stroke(
         dock_rect,
         CornerRadius::same(27),
-        Stroke::new(1.05 + bass * 0.45, border_col),
+        Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
 
@@ -532,18 +516,6 @@ pub fn render_mini_player_dock(
     );
     player_state.last_mini_cover_rect = Some(cover_rect);
     if morph_t < 0.02 {
-        if !power_saver && status == VelvaPlaybackStatus::Playing {
-            let time = ui.input(|i| i.time);
-            crate::theme::paint_acoustic_corona(
-                ui.painter(),
-                cover_rect,
-                19.0,
-                accent_col,
-                dom_color,
-                spectrum,
-                time,
-            );
-        }
         VelvaTheme::paint_cover_art(
             ui,
             cover_rect,
@@ -875,7 +847,7 @@ pub fn render_mini_player_dock(
     }
 }
 
-/// Reproductor inmersivo con columnas 12% más centradas, carátula +15% con Corona Acústica y letras líquidas por sílaba
+/// Reproductor inmersivo con carátula con halo Kawarp y letras líquidas por sílaba
 #[allow(clippy::too_many_arguments)]
 pub fn render_fullscreen_player(
     ui: &mut Ui,
@@ -896,25 +868,33 @@ pub fn render_fullscreen_player(
     lyrics: Option<&VelvaParsedLyrics>,
     queue: &[VelvaTrack],
     queue_index: usize,
+    track_mixes: &[VelvaTrackMix],
     spectrum: (f32, f32, f32),
     morph_t: f32,
     remote_state: Option<&VelvaPlaybackState>,
+    lan_peer: Option<&str>,
     actions: &mut Vec<PlayerAction>,
 ) {
     let full_rect = ui.max_rect();
     let dt = ui.input(|i| i.stable_dt);
-    let (bass, _mid, _high) = if power_saver { (0.0, 0.0, 0.0) } else { spectrum };
+    let (bass, _mid, _high) = if power_saver {
+        (0.0, 0.0, 0.0)
+    } else {
+        spectrum
+    };
 
     let target_scale = if status == VelvaPlaybackStatus::Playing {
-        1.0 + bass * 0.028
+        1.0
     } else {
-        0.93
+        0.92
     };
+    let is_minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
     if player_state
         .cover_scale_spring
         .step(target_scale, dt, power_saver)
+        && !is_minimized
     {
-        ui.ctx().request_repaint();
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 
     let dom_color = media.ambient.blended_color(power_saver);
@@ -923,17 +903,24 @@ pub fn render_fullscreen_player(
 
     // 1. Botón discreto de cerrar + píldora rápida para alternar tema
     let close_pos = Pos2::new(full_rect.left() + 18.0, full_rect.top() + 16.0);
-    let close_rect = Rect::from_min_size(close_pos, Vec2::splat(32.0));
+    let close_rect = Rect::from_min_size(close_pos, Vec2::splat(38.0));
     let close_hovered = ui.rect_contains_pointer(close_rect);
     let close_alpha = if close_hovered { 1.0 } else { 0.50 };
     paint_icon(
         ui.painter(),
         close_rect.center(),
-        16.0,
+        20.0,
         VelvaIcon::Collapse,
         Color32::from_white_alpha((close_alpha * 255.0) as u8),
     );
-    if ui.interact(close_rect, ui.make_persistent_id("velva_fs_close_btn"), Sense::click()).clicked() {
+    if ui
+        .interact(
+            close_rect,
+            ui.make_persistent_id("velva_fs_close_btn"),
+            Sense::click(),
+        )
+        .clicked()
+    {
         actions.push(PlayerAction::CloseFullscreen);
     }
 
@@ -980,13 +967,20 @@ pub fn render_fullscreen_player(
         actions.push(PlayerAction::CycleSkyMode);
     }
 
-    // 2. Botón discreto de Cola (30x30) en esquina inferior derecha
+    // 2. Botón discreto de Cola en esquina inferior derecha
     let queue_rect = Rect::from_min_size(
-        Pos2::new(full_rect.right() - 22.0 - 30.0, full_rect.bottom() - 20.0 - 30.0),
-        Vec2::splat(30.0),
+        Pos2::new(
+            full_rect.right() - 22.0 - 38.0,
+            full_rect.bottom() - 20.0 - 38.0,
+        ),
+        Vec2::splat(38.0),
     );
     let queue_hovered = ui.rect_contains_pointer(queue_rect);
-    let queue_alpha = if player_state.show_queue_drawer || queue_hovered { 1.0 } else { 0.55 };
+    let queue_alpha = if player_state.show_queue_drawer || queue_hovered {
+        1.0
+    } else {
+        0.55
+    };
     if player_state.show_queue_drawer {
         ui.painter().rect_filled(
             queue_rect,
@@ -997,11 +991,18 @@ pub fn render_fullscreen_player(
     paint_icon(
         ui.painter(),
         queue_rect.center(),
-        16.0,
+        20.0,
         VelvaIcon::Queue,
         Color32::from_white_alpha((queue_alpha * 255.0) as u8),
     );
-    if ui.interact(queue_rect, ui.make_persistent_id("velva_fs_q_toggle_btn"), Sense::click()).clicked() {
+    if ui
+        .interact(
+            queue_rect,
+            ui.make_persistent_id("velva_fs_q_toggle_btn"),
+            Sense::click(),
+        )
+        .clicked()
+    {
         player_state.show_queue_drawer = !player_state.show_queue_drawer;
     }
 
@@ -1038,7 +1039,11 @@ pub fn render_fullscreen_player(
         icon_center,
         14.0,
         VelvaIcon::Volume(volume <= 0.001),
-        if icon_resp.hovered() { Color32::WHITE } else { accent_col },
+        if icon_resp.hovered() {
+            Color32::WHITE
+        } else {
+            accent_col
+        },
     );
     if icon_resp.clicked() {
         let next_vol = if volume <= 0.001 { 0.85 } else { 0.0 };
@@ -1047,10 +1052,7 @@ pub fn render_fullscreen_player(
 
     let track_top = vol_top_y + 24.0;
     let track_h = (vol_bot_y - track_top).max(70.0);
-    let track_rect = Rect::from_min_size(
-        Pos2::new(vol_x, track_top),
-        Vec2::new(4.5, track_h),
-    );
+    let track_rect = Rect::from_min_size(Pos2::new(vol_x, track_top), Vec2::new(4.5, track_h));
     let vol_interact_rect = Rect::from_center_size(
         track_rect.center(),
         Vec2::new(vol_interact_w, track_h + 12.0),
@@ -1088,7 +1090,8 @@ pub fn render_fullscreen_player(
             track_rect.right_bottom(),
         );
         let soft_bar_col = crate::media::lerp_color(Color32::WHITE, accent_col, 0.55);
-        ui.painter().rect_filled(fill_rect, CornerRadius::same(2), soft_bar_col);
+        ui.painter()
+            .rect_filled(fill_rect, CornerRadius::same(2), soft_bar_col);
     }
 
     let left_zone_rect = Rect::from_min_size(
@@ -1119,6 +1122,7 @@ pub fn render_fullscreen_player(
         spectrum,
         morph_t,
         remote_state,
+        lan_peer,
         actions,
     );
 
@@ -1135,6 +1139,7 @@ pub fn render_fullscreen_player(
                 queue,
                 queue_index,
                 power_saver,
+                track_mixes,
                 actions,
             );
         });
@@ -1156,7 +1161,7 @@ pub fn render_fullscreen_player(
     }
 }
 
-/// Bloque horizontal único de la mitad izquierda con carátula +15% y Corona Acústica Líquida
+/// Bloque horizontal único de la mitad izquierda con carátula + halo Kawarp
 #[allow(clippy::too_many_arguments)]
 fn render_player_left_horizontal_block(
     ui: &mut Ui,
@@ -1175,6 +1180,7 @@ fn render_player_left_horizontal_block(
     spectrum: (f32, f32, f32),
     morph_t: f32,
     remote_state: Option<&VelvaPlaybackState>,
+    lan_peer: Option<&str>,
     actions: &mut Vec<PlayerAction>,
 ) {
     let left_w = zone_rect.width();
@@ -1187,7 +1193,13 @@ fn render_player_left_horizontal_block(
     let scaled_cover = cover_size * player_state.cover_scale_spring.value;
 
     let block_hover_id = ui.make_persistent_id("velva_fs_left_block_hov");
-    let is_block_hovered = ui.rect_contains_pointer(zone_rect);
+    let is_block_hovered = player_state.devices_popover_open
+        || ui.input(|i| {
+            i.pointer
+                .hover_pos()
+                .map(|pos| zone_rect.contains(pos))
+                .unwrap_or(false)
+        });
     let hover_t = ui.ctx().animate_bool_with_time(
         block_hover_id,
         is_block_hovered,
@@ -1199,12 +1211,12 @@ fn render_player_left_horizontal_block(
         .and_then(|u| media.get_full(rt, u).map(|c| c.texture.clone()));
 
     let dom_color = media.ambient.blended_color(power_saver);
-    let sec_color = media.ambient.blended_secondary_color(power_saver);
     let accent_col = VelvaTheme::vibrant_accent_color(dom_color);
-    let sec_accent = VelvaTheme::vibrant_accent_color(sec_color);
     let title_size = (left_w * 0.072).clamp(22.0, 40.0);
     let artist_size = (title_size * 0.54).clamp(14.0, 20.0);
-    let time = ui.input(|i| i.time);
+    let cover_blur_tex = track
+        .and_then(|t| t.best_cover_url())
+        .and_then(|u| media.get_full(rt, u).map(|c| c.kawarp_blur.clone()));
 
     if is_wide {
         let cover_x = zone_rect.left() + 6.0;
@@ -1218,24 +1230,8 @@ fn render_player_left_horizontal_block(
         player_state.last_fs_cover_rect = Some(cover_rect);
 
         if morph_t >= 0.98 {
-            if !power_saver {
-                crate::theme::paint_feathered_rounded_rect(
-                    ui.painter(),
-                    cover_rect,
-                    16.0,
-                    22.0 + spectrum.0 * 10.0,
-                    accent_col,
-                    0.48 + spectrum.0 * 0.35,
-                );
-                crate::theme::paint_acoustic_corona(
-                    ui.painter(),
-                    cover_rect,
-                    16.0,
-                    accent_col,
-                    sec_accent,
-                    spectrum,
-                    time,
-                );
+            if let Some(blur) = cover_blur_tex.as_ref() {
+                paint_cover_halo(ui, cover_rect, blur);
             }
             VelvaTheme::paint_cover_art(
                 ui,
@@ -1249,8 +1245,13 @@ fn render_player_left_horizontal_block(
 
         let info_x = cover_x + cover_size + gap;
         let info_w = (zone_rect.right() - info_x - 6.0).max(160.0);
-        let est_lines = if track.map(|t| t.title.len() > 18).unwrap_or(false) { 2.0 } else { 1.0 };
-        let content_h = (est_lines * (title_size * 1.12) + artist_size + 56.0).clamp(104.0, cover_size);
+        let est_lines = if track.map(|t| t.title.len() > 18).unwrap_or(false) {
+            2.0
+        } else {
+            1.0
+        };
+        let content_h =
+            (est_lines * (title_size * 1.12) + artist_size + 56.0).clamp(104.0, cover_size);
         let info_rect = Rect::from_min_size(
             Pos2::new(info_x, center_y - content_h * 0.5),
             Vec2::new(info_w, content_h + 44.0),
@@ -1267,6 +1268,7 @@ fn render_player_left_horizontal_block(
                     accent_col,
                     spectrum.0,
                     power_saver,
+                    player_state,
                     actions,
                 );
                 ui.add_space(12.0);
@@ -1284,6 +1286,7 @@ fn render_player_left_horizontal_block(
                     power_saver,
                     player_state,
                     remote_state,
+                    lan_peer,
                     actions,
                 );
             }
@@ -1299,19 +1302,12 @@ fn render_player_left_horizontal_block(
         s_ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 let (cov_slot, _) = ui.allocate_exact_size(Vec2::splat(cover_size), Sense::hover());
-                let cover_rect = Rect::from_center_size(cov_slot.center(), Vec2::splat(scaled_cover));
+                let cover_rect =
+                    Rect::from_center_size(cov_slot.center(), Vec2::splat(scaled_cover));
                 player_state.last_fs_cover_rect = Some(cover_rect);
                 if morph_t >= 0.98 {
-                    if !power_saver {
-                        crate::theme::paint_acoustic_corona(
-                            ui.painter(),
-                            cover_rect,
-                            16.0,
-                            accent_col,
-                            sec_accent,
-                            spectrum,
-                            time,
-                        );
+                    if let Some(blur) = cover_blur_tex.as_ref() {
+                        paint_cover_halo(ui, cover_rect, blur);
                     }
                     VelvaTheme::paint_cover_art(
                         ui,
@@ -1334,6 +1330,7 @@ fn render_player_left_horizontal_block(
                             accent_col,
                             spectrum.0,
                             power_saver,
+                            player_state,
                             actions,
                         );
                     });
@@ -1355,6 +1352,7 @@ fn render_player_left_horizontal_block(
                     power_saver,
                     player_state,
                     remote_state,
+                    lan_peer,
                     actions,
                 );
             }
@@ -1371,43 +1369,48 @@ fn render_left_title_artist(
     accent_col: Color32,
     bass: f32,
     power_saver: bool,
+    player_state: &mut PlayerUiState,
     actions: &mut Vec<PlayerAction>,
 ) {
     let avail_w = ui.available_width().max(120.0);
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = avail_w;
-    job.append(
-        &t.title,
-        0.0,
-        TextFormat {
-            font_id: VelvaTheme::bold_font_id(title_size),
-            color: Color32::WHITE,
-            ..Default::default()
-        },
-    );
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let width_key = avail_w.round() as u32;
+    let size_key = title_size.to_bits();
+    let galley = match player_state.cached_title_galley.as_ref() {
+        Some((title, width, size, galley))
+            if title == &t.title && *width == width_key && *size == size_key =>
+        {
+            Arc::clone(galley)
+        }
+        _ => {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = avail_w;
+            job.append(
+                &t.title,
+                0.0,
+                TextFormat {
+                    font_id: VelvaTheme::bold_font_id(title_size),
+                    color: Color32::WHITE,
+                    ..Default::default()
+                },
+            );
+            let galley = ui.fonts(|f| f.layout_job(job));
+            player_state.cached_title_galley =
+                Some((t.title.clone(), width_key, size_key, Arc::clone(&galley)));
+            galley
+        }
+    };
     let g_size = galley.size();
     let (title_rect, _) = ui.allocate_exact_size(g_size, Sense::hover());
 
     if !power_saver {
-        // Glow de doble caída sobre las letras del título (núcleo vivo 2..4px + atmósfera amplia que respira con bass * 0.35)
-        let pulse = 1.0 + bass * 0.35;
-        for (radius, base_a) in [(7.5_f32 * pulse, 8u8), (3.8_f32 * pulse, 15u8), (1.8_f32, 26u8)] {
-            let a = ((base_a as f32) * pulse).clamp(4.0, 44.0) as u8;
-            let pr = ((accent_col.r() as u16 * a as u16) / 255) as u8;
-            let pg = ((accent_col.g() as u16 * a as u16) / 255) as u8;
-            let pb = ((accent_col.b() as u16 * a as u16) / 255) as u8;
-            let shadow_col = Color32::from_rgba_premultiplied(pr, pg, pb, a);
-            for k in 0..8 {
-                let ang = (k as f32) * std::f32::consts::TAU / 8.0;
-                let off = Vec2::new(ang.cos() * radius, ang.sin() * radius);
-                ui.painter().galley_with_override_text_color(
-                    title_rect.min + off,
-                    galley.clone(),
-                    shadow_col,
-                );
-            }
-        }
+        let alpha = (16.0 + bass.clamp(0.0, 1.0) * 8.0) as u8;
+        let shadow =
+            Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), alpha);
+        ui.painter().galley_with_override_text_color(
+            title_rect.min + Vec2::new(0.0, 1.5),
+            Arc::clone(&galley),
+            shadow,
+        );
     }
     ui.painter().galley(title_rect.min, galley, Color32::WHITE);
 
@@ -1415,16 +1418,9 @@ fn render_left_title_artist(
     let artist_name = t.primary_artist_name();
     let artist_tint = crate::media::lerp_color(Color32::WHITE, accent_col, 0.32);
     let artist_lbl = ui.add(
-        egui::Label::new(
-            RichText::new(artist_name)
-                .size(artist_size)
-                .color(Color32::from_rgba_unmultiplied(
-                    artist_tint.r(),
-                    artist_tint.g(),
-                    artist_tint.b(),
-                    220,
-                )),
-        )
+        egui::Label::new(RichText::new(artist_name).size(artist_size).color(
+            Color32::from_rgba_unmultiplied(artist_tint.r(), artist_tint.g(), artist_tint.b(), 220),
+        ))
         .sense(Sense::click()),
     );
     if artist_lbl.clicked() {
@@ -1449,36 +1445,48 @@ fn render_left_controls_and_bar(
     is_liked: bool,
     hover_t: f32,
     accent_col: Color32,
-    power_saver: bool,
+    _power_saver: bool,
     player_state: &mut PlayerUiState,
     remote_state: Option<&VelvaPlaybackState>,
+    lan_peer: Option<&str>,
     actions: &mut Vec<PlayerAction>,
 ) {
     let tight = ui.available_width() < 260.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(if tight { 6.0 } else { 10.0 }, 0.0);
 
-        let (prev_r, prev_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-        paint_icon(ui.painter(), prev_r.center(), 13.5, VelvaIcon::Prev, Color32::WHITE);
+        let (prev_r, prev_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        paint_icon(
+            ui.painter(),
+            prev_r.center(),
+            18.0,
+            VelvaIcon::Prev,
+            Color32::WHITE,
+        );
         if prev_resp.clicked() {
             actions.push(PlayerAction::Prev);
         }
 
-        let (pp_r, pp_resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-        let pp_icon = if status == VelvaPlaybackStatus::Playing
-            || status == VelvaPlaybackStatus::Loading
-        {
-            VelvaIcon::Pause
-        } else {
-            VelvaIcon::Play
-        };
-        paint_icon(ui.painter(), pp_r.center(), 14.5, pp_icon, Color32::WHITE);
+        let (pp_r, pp_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        let pp_icon =
+            if status == VelvaPlaybackStatus::Playing || status == VelvaPlaybackStatus::Loading {
+                VelvaIcon::Pause
+            } else {
+                VelvaIcon::Play
+            };
+        paint_icon(ui.painter(), pp_r.center(), 20.0, pp_icon, Color32::WHITE);
         if pp_resp.clicked() {
             actions.push(PlayerAction::TogglePlayPause);
         }
 
-        let (next_r, next_resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-        paint_icon(ui.painter(), next_r.center(), 13.5, VelvaIcon::Next, Color32::WHITE);
+        let (next_r, next_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+        paint_icon(
+            ui.painter(),
+            next_r.center(),
+            18.0,
+            VelvaIcon::Next,
+            Color32::WHITE,
+        );
         if next_resp.clicked() {
             actions.push(PlayerAction::Next);
         }
@@ -1487,7 +1495,7 @@ fn render_left_controls_and_bar(
 
         ui.label(
             RichText::new(format_duration(pos_ms))
-                .size(11.5)
+                .size(13.0)
                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 180)),
         );
 
@@ -1497,7 +1505,7 @@ fn render_left_controls_and_bar(
 
         let (bar_rect, bar_resp) =
             ui.allocate_exact_size(Vec2::new(prog_bar_w, 16.0), Sense::click_and_drag());
-        let inner_bar = Rect::from_center_size(bar_rect.center(), Vec2::new(prog_bar_w, 3.5));
+        let inner_bar = Rect::from_center_size(bar_rect.center(), Vec2::new(prog_bar_w, 4.5));
 
         if bar_resp.clicked() || bar_resp.dragged() {
             if let Some(pos) = bar_resp.interact_pointer_pos() {
@@ -1507,8 +1515,11 @@ fn render_left_controls_and_bar(
             }
         }
 
-        ui.painter()
-            .rect_filled(inner_bar, CornerRadius::same(2), VelvaTheme::white_alpha(56));
+        ui.painter().rect_filled(
+            inner_bar,
+            CornerRadius::same(2),
+            VelvaTheme::white_alpha(56),
+        );
         let filled_w = inner_bar.width() * progress;
         if filled_w > 0.0 {
             let fill_rect =
@@ -1520,45 +1531,70 @@ fn render_left_controls_and_bar(
 
         ui.label(
             RichText::new(format_duration(dur_ms))
-                .size(11.5)
+                .size(13.0)
                 .color(Color32::from_rgba_unmultiplied(255, 255, 255, 140)),
         );
     });
 
-    let sub_alpha = (hover_t * 0.90).clamp(0.0, 0.90);
+    let sub_alpha = if player_state.devices_popover_open {
+        0.90
+    } else {
+        (hover_t * 0.90).clamp(0.0, 0.90)
+    };
+    let mut devices_anchor = None;
     if sub_alpha > 0.02 {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
             let sub_color = Color32::from_white_alpha((sub_alpha * 255.0) as u8);
 
-            let (hr_r, hr_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            let (hr_r, hr_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
             let heart_col = if is_liked {
                 Color32::from_rgb(0xFF, 0x3B, 0x5C)
             } else {
                 sub_color
             };
-            paint_icon(ui.painter(), hr_r.center(), 13.0, VelvaIcon::Heart(is_liked), heart_col);
+            paint_icon(
+                ui.painter(),
+                hr_r.center(),
+                17.5,
+                VelvaIcon::Heart(is_liked),
+                heart_col,
+            );
             if hr_resp.clicked() {
                 actions.push(PlayerAction::ToggleLike(t.clone()));
             }
 
-            let (sh_r, sh_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-            let sh_col = if is_shuffle { Color32::WHITE } else { sub_color };
-            paint_icon(ui.painter(), sh_r.center(), 13.0, VelvaIcon::Shuffle, sh_col);
+            let (sh_r, sh_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            let sh_col = if is_shuffle {
+                Color32::WHITE
+            } else {
+                sub_color
+            };
+            paint_icon(
+                ui.painter(),
+                sh_r.center(),
+                17.5,
+                VelvaIcon::Shuffle,
+                sh_col,
+            );
             if sh_resp.clicked() {
                 actions.push(PlayerAction::ToggleShuffle);
             }
 
-            let (rp_r, rp_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            let (rp_r, rp_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
             let rep_active = repeat_mode != VelvaRepeatMode::Off;
-            let rp_col = if rep_active { Color32::WHITE } else { sub_color };
+            let rp_col = if rep_active {
+                Color32::WHITE
+            } else {
+                sub_color
+            };
             let rp_icon = if repeat_mode == VelvaRepeatMode::One {
                 VelvaIcon::RepeatOne
             } else {
                 VelvaIcon::Repeat
             };
-            paint_icon(ui.painter(), rp_r.center(), 13.0, rp_icon, rp_col);
+            paint_icon(ui.painter(), rp_r.center(), 17.5, rp_icon, rp_col);
             if rp_resp.clicked() {
                 actions.push(PlayerAction::CycleRepeat);
             }
@@ -1570,42 +1606,63 @@ fn render_left_controls_and_bar(
                     .unwrap_or(1);
                 SUPPORTED_PLAYBACK_SPEEDS[(idx + 1) % SUPPORTED_PLAYBACK_SPEEDS.len()]
             };
-            let (sp_r, sp_resp) = ui.allocate_exact_size(Vec2::new(34.0, 24.0), Sense::click());
+            let (sp_r, sp_resp) = ui.allocate_exact_size(Vec2::new(42.0, 32.0), Sense::click());
             ui.painter().text(
                 sp_r.center(),
                 egui::Align2::CENTER_CENTER,
                 format!("{speed:.2}x"),
-                FontId::proportional(11.0),
+                FontId::proportional(13.5),
                 sub_color,
             );
             if sp_resp.clicked() {
                 actions.push(PlayerAction::SetSpeed(next_speed));
             }
 
-            let (rd_r, rd_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-            paint_icon(ui.painter(), rd_r.center(), 13.0, VelvaIcon::Radio, sub_color);
+            let (rd_r, rd_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            paint_icon(
+                ui.painter(),
+                rd_r.center(),
+                17.5,
+                VelvaIcon::Radio,
+                sub_color,
+            );
             if rd_resp.clicked() {
                 actions.push(PlayerAction::StartRadio(t.clone()));
             }
 
-            let (dev_r, dev_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-            let dev_col = if player_state.devices_popover_open { accent_col } else { sub_color };
-            paint_icon(ui.painter(), dev_r.center(), 13.0, VelvaIcon::Devices, dev_col);
-            if dev_resp.on_hover_text("Dispositivos conectados (Handoff)").clicked() {
+            let (dev_r, dev_resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+            devices_anchor = Some(dev_r);
+            let dev_col = if player_state.devices_popover_open {
+                accent_col
+            } else {
+                sub_color
+            };
+            paint_icon(
+                ui.painter(),
+                dev_r.center(),
+                17.5,
+                VelvaIcon::Devices,
+                dev_col,
+            );
+            if dev_resp
+                .on_hover_text("Dispositivos conectados (Handoff)")
+                .clicked()
+            {
                 player_state.devices_popover_open = !player_state.devices_popover_open;
             }
         });
+    }
 
-        if player_state.devices_popover_open {
-            let full_rect = ui.ctx().screen_rect();
-            let anchor = Rect::from_center_size(Pos2::new(ui.max_rect().left() + 100.0, ui.max_rect().top() + 80.0), Vec2::splat(32.0));
+    if player_state.devices_popover_open {
+        let full_rect = ui.ctx().screen_rect();
+        if let Some(anchor) = devices_anchor {
             let dismissed = render_devices_popover(
                 ui,
                 anchor,
                 full_rect,
                 status,
                 remote_state,
-                None,
+                lan_peer,
                 actions,
             );
             if dismissed {
@@ -1628,6 +1685,7 @@ fn render_queue_panel(
     queue: &[VelvaTrack],
     queue_index: usize,
     power_saver: bool,
+    track_mixes: &[VelvaTrackMix],
     actions: &mut Vec<PlayerAction>,
 ) {
     let accent_col = VelvaTheme::vibrant_accent_color(media.ambient.blended_color(power_saver));
@@ -1644,7 +1702,11 @@ fn render_queue_panel(
             } else {
                 format!("{} canciones", queue.len())
             };
-            ui.label(RichText::new(sub).size(12.5).color(VelvaTheme::TEXT_SECONDARY));
+            ui.label(
+                RichText::new(sub)
+                    .size(12.5)
+                    .color(VelvaTheme::TEXT_SECONDARY),
+            );
         });
         if queue.len() > 1 {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1658,7 +1720,9 @@ fn render_queue_panel(
                 .corner_radius(CornerRadius::same(14));
                 if ui
                     .add(mix_btn)
-                    .on_hover_text("Disparar transición DJ Crossfade inmediatamente hacia la siguiente pista")
+                    .on_hover_text(
+                        "Disparar transición DJ Crossfade inmediatamente hacia la siguiente pista",
+                    )
                     .clicked()
                 {
                     actions.push(PlayerAction::Next);
@@ -1687,6 +1751,9 @@ fn render_queue_panel(
                 let row_id = ui.make_persistent_id(("velva_q_row", &item.id, idx));
                 let (row_rect, row_resp) =
                     ui.allocate_exact_size(Vec2::new(full_w, 60.0), Sense::click());
+                if !ui.is_rect_visible(row_rect) {
+                    continue;
+                }
                 let is_hovered = ui.rect_contains_pointer(row_rect);
                 let hov_t = ui.ctx().animate_bool_with_time(
                     row_id.with("anim"),
@@ -1695,7 +1762,12 @@ fn render_queue_panel(
                 );
 
                 let bg = if is_cur {
-                    VelvaTheme::FILL_DEFAULT
+                    Color32::from_rgba_unmultiplied(
+                        accent_col.r(),
+                        accent_col.g(),
+                        accent_col.b(),
+                        20,
+                    )
                 } else {
                     crate::media::lerp_color(Color32::TRANSPARENT, VelvaTheme::FILL_HOVER, hov_t)
                 };
@@ -1703,15 +1775,29 @@ fn render_queue_panel(
                     ui.painter()
                         .rect_filled(row_rect, CornerRadius::same(12), bg);
                 }
+                if is_cur {
+                    ui.painter().rect_stroke(
+                        row_rect,
+                        CornerRadius::same(12),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                accent_col.r(),
+                                accent_col.g(),
+                                accent_col.b(),
+                                65,
+                            ),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
 
                 let mut removed = false;
                 ui.scope_builder(
                     egui::UiBuilder::new().max_rect(row_rect.shrink2(Vec2::new(10.0, 8.0))),
                     |ui| {
                         ui.horizontal(|ui| {
-                            let tex = item
-                                .best_cover_url()
-                                .and_then(|u| media.get_thumb(rt, u));
+                            let tex = item.best_cover_url().and_then(|u| media.get_thumb(rt, u));
                             let (cov_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                             let overlay = if is_cur {
@@ -1799,6 +1885,46 @@ fn render_queue_panel(
                     actions.push(PlayerAction::PlayQueueIndex(idx));
                 }
                 ui.add_space(4.0);
+                if let Some(next) = queue.get(idx + 1) {
+                    let saved_mix = track_mixes
+                        .iter()
+                        .find(|mix| mix.from_track_id == item.id && mix.to_track_id == next.id);
+                    let label = saved_mix
+                        .map(|mix| format!("Mix · {:.0}s · {}", mix.overlap_secs, mix.eq_mode))
+                        .unwrap_or_else(|| "Mix".to_string());
+                    let pill_fill = Color32::from_rgba_unmultiplied(
+                        accent_col.r(),
+                        accent_col.g(),
+                        accent_col.b(),
+                        20,
+                    );
+                    let pill_stroke = Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            accent_col.r(),
+                            accent_col.g(),
+                            accent_col.b(),
+                            65,
+                        ),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(VelvaTheme::TEXT_PRIMARY),
+                            )
+                            .fill(pill_fill)
+                            .stroke(pill_stroke)
+                            .corner_radius(CornerRadius::same(12)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(PlayerAction::EditTrackMix(item.clone(), next.clone()));
+                    }
+                    ui.add_space(4.0);
+                }
             }
             ui.add_space(36.0);
         });
@@ -1856,23 +1982,14 @@ pub fn render_synced_lyrics_canvas(
     let scroll_rect = ui.available_rect_before_wrap();
     let viewport_h = scroll_rect.height();
     let right_w = scroll_rect.width();
-    let (bass, _mid, _high) = if power_saver { (0.0, 0.0, 0.0) } else { spectrum };
+    let is_minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+    let (bass, _mid, _high) = if power_saver {
+        (0.0, 0.0, 0.0)
+    } else {
+        spectrum
+    };
 
-    // Degradado oscuro sutil detrás de la columna derecha cuando la carátula o el fondo es claro
     let is_auto_sky = accent_mode == AccentTintMode::AutoSky;
-    let col_luma = (0.299 * accent_col.r() as f32 + 0.587 * accent_col.g() as f32 + 0.114 * accent_col.b() as f32) / 255.0;
-    if is_auto_sky || col_luma > 0.48 {
-        let backdrop_a = if is_auto_sky { 88u8 } else { 64u8 };
-        crate::theme::paint_rounded_gradient_rect(
-            ui.painter(),
-            scroll_rect.expand2(Vec2::new(8.0, 2.0)),
-            18.0,
-            Color32::from_rgba_unmultiplied(6, 8, 14, backdrop_a),
-            Color32::from_rgba_unmultiplied(6, 8, 14, backdrop_a / 2),
-            Color32::from_rgba_unmultiplied(6, 8, 14, backdrop_a / 2),
-            Color32::from_rgba_unmultiplied(6, 8, 14, backdrop_a),
-        );
-    }
     let sec_vibrant = VelvaTheme::vibrant_accent_color(secondary_col);
     let base_inactive_rgb = crate::media::lerp_color(accent_col, sec_vibrant, 0.42);
     let inactive_chromatic_rgb = crate::media::lerp_color(base_inactive_rgb, Color32::WHITE, 0.28);
@@ -1920,7 +2037,11 @@ pub fn render_synced_lyrics_canvas(
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("SIN LETRAS DISPONIBLES");
-                let size = if parsed.plain_lyrics.is_some() { 22.0 } else { 13.0 };
+                let size = if parsed.plain_lyrics.is_some() {
+                    22.0
+                } else {
+                    13.0
+                };
                 let color = if parsed.plain_lyrics.is_some() {
                     premul_color(active_peak_rgb, 210)
                 } else {
@@ -1955,7 +2076,9 @@ pub fn render_synced_lyrics_canvas(
         player_state.smooth_active_line +=
             (target_line_f - player_state.smooth_active_line) * alpha_step;
         if (target_line_f - player_state.smooth_active_line).abs() > 0.004 {
-            ui.ctx().request_repaint();
+            if !is_minimized {
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
         } else {
             player_state.smooth_active_line = target_line_f;
         }
@@ -1968,17 +2091,20 @@ pub fn render_synced_lyrics_canvas(
         player_state.manual_scroll_blend +=
             (target_manual_blend - player_state.manual_scroll_blend) * (1.0 - (-10.0 * dt).exp());
         if (target_manual_blend - player_state.manual_scroll_blend).abs() > 0.005 {
-            ui.ctx().request_repaint();
+            if !is_minimized {
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
         }
     }
 
     if !auto_scroll_paused && !power_saver {
-        if player_state.lyrics_scroll_spring.step(
-            player_state.target_lyrics_scroll_y,
-            dt,
-            false,
-        ) {
-            ui.ctx().request_repaint();
+        if player_state
+            .lyrics_scroll_spring
+            .step(player_state.target_lyrics_scroll_y, dt, false)
+        {
+            if !is_minimized {
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
         }
     }
 
@@ -1988,8 +2114,8 @@ pub fn render_synced_lyrics_canvas(
         .auto_shrink([false, false]);
 
     if !auto_scroll_paused && !power_saver {
-        scroll_area = scroll_area
-            .vertical_scroll_offset(player_state.lyrics_scroll_spring.value.max(0.0));
+        scroll_area =
+            scroll_area.vertical_scroll_offset(player_state.lyrics_scroll_spring.value.max(0.0));
     }
 
     let viewport_vec = Vec2::new(right_w, viewport_h);
@@ -1998,6 +2124,17 @@ pub fn render_synced_lyrics_canvas(
     let out = scroll_area.show(ui, |ui| {
         let content_top = ui.cursor().min.y;
         ui.add_space((viewport_h * 0.42).max(80.0));
+
+        let max_wrap_w = (right_w - 44.0).max(160.0);
+        if player_state.cached_line_heights.len() != parsed.synced_lines.len()
+            || (player_state.cached_heights_width - max_wrap_w).abs() > 1.0
+        {
+            player_state
+                .cached_line_heights
+                .resize(parsed.synced_lines.len(), 0.0);
+            player_state.cached_line_heights.fill(0.0);
+            player_state.cached_heights_width = max_wrap_w;
+        }
 
         if frame.active_line_index < 0 {
             let intro_end = parsed.synced_lines[0].time_ms.max(1) as f32;
@@ -2011,13 +2148,12 @@ pub fn render_synced_lyrics_canvas(
                 active_peak_rgb,
                 235,
             );
-            if !power_saver {
-                ui.ctx().request_repaint();
+            if !power_saver && !is_minimized {
+                ui.ctx().request_repaint_after(Duration::from_millis(33));
             }
             ui.add_space(18.0);
         }
 
-        let max_wrap_w = (right_w - 44.0).max(160.0);
         let scale = (right_w / 540.0).clamp(0.78, 1.08);
         let manual_w = player_state.manual_scroll_blend.clamp(0.0, 1.0);
 
@@ -2048,8 +2184,35 @@ pub fn render_synced_lyrics_canvas(
             let trimmed = line.text.trim();
             let is_dots_line = trimmed == "..." || trimmed == "♪";
 
-            let far_size = if cont_delta > 1.2 { 21.0 * scale } else { 22.0 * scale };
-            let target_font_size = lerp_f32(far_size, 27.5 * scale, focus);
+            let far_size = if cont_delta > 1.2 {
+                24.0 * scale
+            } else {
+                25.5 * scale
+            };
+            let target_font_size = lerp_f32(far_size, 32.5 * scale, focus);
+            let estimated_lines = ((trimmed.chars().count() as f32 * target_font_size * 0.53)
+                / max_wrap_w)
+                .ceil()
+                .max(1.0);
+            let estimated_h = if let Some(cached) = player_state
+                .cached_line_heights
+                .get(idx)
+                .copied()
+                .filter(|height| *height > 0.0)
+            {
+                cached
+            } else if is_dots_line {
+                36.0
+            } else {
+                (estimated_lines * target_font_size * 1.25).max(28.0)
+            };
+            let estimated_rect =
+                Rect::from_min_size(ui.cursor().min, Vec2::new(right_w, estimated_h));
+            if !is_active && !ui.is_rect_visible(estimated_rect.expand2(Vec2::new(0.0, 120.0))) {
+                ui.allocate_space(Vec2::new(right_w, estimated_h));
+                ui.add_space(24.0);
+                continue;
+            }
 
             // Legibilidad reforzada: opacidad mínima ~0.38 (97/255) en líneas pasadas/futuras
             let inactive_base_a = if cont_delta < 0.0 {
@@ -2066,22 +2229,25 @@ pub fn render_synced_lyrics_canvas(
                 2 => 118.0,
                 _ => 97.0,
             };
-            let base_alpha = lerp_f32(cine_alpha, manual_alpha, manual_w).round().clamp(97.0, 255.0) as u8;
+            let base_alpha = lerp_f32(cine_alpha, manual_alpha, manual_w)
+                .round()
+                .clamp(97.0, 255.0) as u8;
 
             let raw_blur = if abs_d <= 1.0 {
                 (1.0 - focus) * 2.15 * scale
             } else {
-                lerp_f32(2.15 * scale, 3.10 * scale, (abs_d - 1.0).clamp(0.0, 1.5) / 1.5)
+                lerp_f32(
+                    2.15 * scale,
+                    3.10 * scale,
+                    (abs_d - 1.0).clamp(0.0, 1.5) / 1.5,
+                )
             };
             let blur_r = raw_blur * (1.0 - manual_w);
 
             let row_id = ui.make_persistent_id(("velva_cinematic_line", idx));
-            let hidden_line = presence < 0.03 && base_alpha < 4;
-            let was_hov = if hidden_line {
-                false
-            } else {
-                ui.ctx().data(|d| d.get_temp::<bool>(row_id).unwrap_or(false))
-            };
+            let was_hov = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(row_id).unwrap_or(false));
 
             let mut job = LayoutJob::default();
             job.halign = Align::Center;
@@ -2102,7 +2268,8 @@ pub fn render_synced_lyrics_canvas(
                         };
                         let unplayed_col = premul_color(inactive_chromatic_rgb, 112);
                         let sung_col = premul_color(active_peak_rgb, 255);
-                        let w_col = crate::media::lerp_color(unplayed_col, sung_col, word_fill * focus);
+                        let w_col =
+                            crate::media::lerp_color(unplayed_col, sung_col, word_fill * focus);
                         let needs_space = w_idx + 1 < words.len()
                             && !w.text.ends_with(' ')
                             && !words[w_idx + 1].text.starts_with(' ');
@@ -2124,7 +2291,8 @@ pub fn render_synced_lyrics_canvas(
                 } else {
                     // Barrido progresivo carácter por carácter usando line_progress cuando el LRC es por línea
                     let total_chars = trimmed.chars().count().max(1);
-                    let prog_chars = ((frame.line_progress as f32) * (total_chars as f32)).clamp(0.0, total_chars as f32);
+                    let prog_chars = ((frame.line_progress as f32) * (total_chars as f32))
+                        .clamp(0.0, total_chars as f32);
                     let full_lit = prog_chars.floor() as usize;
                     let partial_t = prog_chars.fract();
 
@@ -2202,120 +2370,84 @@ pub fn render_synced_lyrics_canvas(
             } else {
                 galley.size().y.max(28.0)
             };
+            player_state.cached_line_heights[idx] = line_h;
 
-            let sense = if hidden_line {
-                Sense::hover()
-            } else {
-                Sense::click()
-            };
             let (line_rect, line_resp) =
-                ui.allocate_exact_size(Vec2::new(line_w, line_h), sense);
+                ui.allocate_exact_size(Vec2::new(line_w, line_h), Sense::click());
 
             ui.ctx().data_mut(|d| {
-                d.insert_temp(row_id, !hidden_line && line_resp.hovered());
+                d.insert_temp(row_id, line_resp.hovered());
             });
 
-            if !hidden_line {
-                if is_dots_line {
-                    let dot_prog = if is_active {
-                        frame.line_progress as f32
-                    } else if cont_delta < 0.0 {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let max_a = if is_active || was_hov { 240 } else { base_alpha };
-                    paint_animated_dots(
-                        ui.painter(),
-                        line_rect.center(),
-                        dot_prog,
-                        time,
-                        if is_active { active_peak_rgb } else { inactive_chromatic_rgb },
-                        max_a,
-                    );
-                    if is_active && !power_saver {
-                        ui.ctx().request_repaint();
-                    }
+            if is_dots_line {
+                let dot_prog = if is_active {
+                    frame.line_progress as f32
+                } else if cont_delta < 0.0 {
+                    1.0
                 } else {
-                    // Elevación líquida en Y (-2.5px en la línea/sílaba activa) + transición de foco
-                    let active_word_lift = if is_active {
-                        -2.5 * focus * (0.7 + 0.3 * (frame.word_progress as f32))
+                    0.0
+                };
+                let max_a = if is_active || was_hov {
+                    240
+                } else {
+                    base_alpha
+                };
+                paint_animated_dots(
+                    ui.painter(),
+                    line_rect.center(),
+                    dot_prog,
+                    time,
+                    if is_active {
+                        active_peak_rgb
                     } else {
-                        0.0
-                    };
-                    let lift_y = if !power_saver && manual_w < 0.5 {
-                        cont_delta.clamp(-1.5, 1.5) * 2.5 * (1.0 - focus) + active_word_lift
-                    } else {
-                        active_word_lift
-                    };
-                    let galley_pos = Pos2::new(line_rect.center().x, line_rect.top() + lift_y);
+                        inactive_chromatic_rgb
+                    },
+                    max_a,
+                );
+                if is_active && !power_saver && !is_minimized {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
+            } else {
+                // Elevación líquida en Y (-2.5px en la línea/sílaba activa) + transición de foco
+                let active_word_lift = if is_active {
+                    -2.5 * focus * (0.7 + 0.3 * (frame.word_progress as f32))
+                } else {
+                    0.0
+                };
+                let lift_y = if !power_saver && manual_w < 0.5 {
+                    cont_delta.clamp(-1.5, 1.5) * 2.5 * (1.0 - focus) + active_word_lift
+                } else {
+                    active_word_lift
+                };
+                let galley_pos = Pos2::new(line_rect.center().x, line_rect.top() + lift_y);
 
-                    // Halo exterior difuminado multicapa detrás de la línea activa usando accent_col
-                    if is_active && !power_saver && focus > 0.25 {
-                        let glow_pulse = (1.0 + bass * 0.38) * focus;
-                        for (rad, base_a) in [(5.2_f32, 10u8), (2.4_f32, 20u8)] {
-                            let ga = ((base_a as f32) * glow_pulse).clamp(4.0, 38.0) as u8;
-                            let glow_col = premul_color(active_peak_rgb, ga);
-                            for k in 0..8 {
-                                let ang = (k as f32) * std::f32::consts::TAU / 8.0;
-                                let off = Vec2::new(ang.cos() * rad, ang.sin() * rad);
-                                ui.painter().galley_with_override_text_color(
-                                    galley_pos + off,
-                                    galley.clone(),
-                                    glow_col,
-                                );
-                            }
-                        }
-                    }
-
-                    if !was_hov && !power_saver && blur_r > 0.18 && focus < 0.92 {
-                        let vis = (base_alpha as f32 / 96.0).clamp(0.0, 1.25);
-                        let blur_mix = (1.0 - focus).clamp(0.0, 1.0);
-                        let c_a = ((22.0 * vis * blur_mix) + (235.0 * focus)).round().clamp(0.0, 255.0) as u8;
-                        let in_a = (11.0 * vis * blur_mix).round().clamp(0.0, 88.0) as u8;
-                        let out_a = (5.0 * vis * blur_mix).round().clamp(0.0, 48.0) as u8;
-
-                        if c_a > 0 {
-                            ui.painter().galley_with_override_text_color(
-                                galley_pos,
-                                galley.clone(),
-                                premul_color(inactive_chromatic_rgb, c_a),
-                            );
-                        }
-
-                        let r_in = 0.55 * blur_r;
-                        let r_out = 1.10 * blur_r;
-                        for k in 0..6 {
-                            let angle_in = (k as f32) * std::f32::consts::TAU / 6.0;
-                            if in_a > 0 {
-                                let off_in =
-                                    Vec2::new(angle_in.cos() * r_in, angle_in.sin() * r_in);
-                                ui.painter().galley_with_override_text_color(
-                                    galley_pos + off_in,
-                                    galley.clone(),
-                                    premul_color(inactive_chromatic_rgb, in_a),
-                                );
-                            }
-                            if out_a > 0 {
-                                let angle_out = angle_in + std::f32::consts::FRAC_PI_6;
-                                let off_out =
-                                    Vec2::new(angle_out.cos() * r_out, angle_out.sin() * r_out);
-                                ui.painter().galley_with_override_text_color(
-                                    galley_pos + off_out,
-                                    galley.clone(),
-                                    premul_color(inactive_chromatic_rgb, out_a),
-                                );
-                            }
-                        }
-                    } else {
-                        ui.painter().galley(galley_pos, galley, Color32::WHITE);
-                    }
+                // Soft single-pass halo for the active lyric.
+                if is_active && !power_saver && focus > 0.25 {
+                    let glow_pulse = (1.0 + bass * 0.38) * focus;
+                    let glow_alpha = (18.0 * glow_pulse).clamp(5.0, 24.0) as u8;
+                    ui.painter().galley_with_override_text_color(
+                        galley_pos + Vec2::new(0.0, 1.2),
+                        galley.clone(),
+                        premul_color(active_peak_rgb, glow_alpha),
+                    );
                 }
 
-                if line_resp.clicked() {
-                    player_state.manual_scroll_until = None;
-                    actions.push(PlayerAction::SeekMs(line.time_ms));
+                if !was_hov && !power_saver && blur_r > 0.18 && focus < 0.92 {
+                    let vis = (base_alpha as f32 / 96.0).clamp(0.0, 1.25);
+                    let blur_mix = (1.0 - focus).clamp(0.0, 1.0);
+                    let shadow_alpha = (8.0 + 14.0 * vis * blur_mix).round().clamp(8.0, 26.0) as u8;
+                    ui.painter().galley_with_override_text_color(
+                        galley_pos + Vec2::new(0.0, blur_r.min(1.0)),
+                        galley.clone(),
+                        premul_color(inactive_chromatic_rgb, shadow_alpha),
+                    );
                 }
+                ui.painter().galley(galley_pos, galley, Color32::WHITE);
+            }
+
+            if line_resp.clicked() {
+                player_state.manual_scroll_until = None;
+                actions.push(PlayerAction::SeekMs(line.time_ms));
             }
 
             if is_active
@@ -2337,7 +2469,7 @@ pub fn render_synced_lyrics_canvas(
                 player_state.last_lyrics_viewport = viewport_vec;
             }
 
-            ui.add_space(20.0);
+            ui.add_space(24.0);
         }
 
         ui.add_space((viewport_h * 0.45).max(110.0));

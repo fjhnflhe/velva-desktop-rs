@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rand::Rng;
@@ -7,7 +8,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 use crate::models::{VelvaArtistTransition, VelvaPlaybackState, VelvaSession, VelvaSnapshot};
@@ -74,12 +75,291 @@ pub struct VelvaPairInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VelvaPairSyncResponse {
     pub merged_snapshot: VelvaSnapshot,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "playbackState",
+        alias = "playback_state"
+    )]
+    pub playback_state: Option<VelvaPlaybackState>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "peerIp",
+        alias = "peer_ip"
+    )]
+    pub peer_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VelvaQrAuthPayload {
+    #[serde(default)]
     pub session: Option<VelvaSession>,
+    #[serde(default)]
     pub snapshot: VelvaSnapshot,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "playbackState",
+        alias = "playback_state"
+    )]
+    pub playback_state: Option<VelvaPlaybackState>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "peerIp",
+        alias = "peer_ip"
+    )]
+    pub peer_ip: Option<String>,
+}
+
+pub fn parse_qr_auth_payload(body: &str) -> Result<VelvaQrAuthPayload, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| error.to_string())?;
+    normalize_epoch_timestamps(&mut value);
+
+    let session = value
+        .get("session")
+        .and_then(|session| session.as_object())
+        .filter(|session| {
+            let access_token = session
+                .get("accessToken")
+                .or_else(|| session.get("access_token"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let user_id = session
+                .get("userId")
+                .or_else(|| session.get("user_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            !access_token.trim().is_empty() && !user_id.trim().is_empty()
+        })
+        .map(|session| {
+            serde_json::from_value(serde_json::Value::Object(session.clone()))
+                .map_err(|error| error.to_string())
+        })
+        .transpose()?;
+
+    let playback_state = extract_playback_state(&value)?;
+    let snapshot_value = value
+        .get("snapshot")
+        .filter(|snapshot| !snapshot.is_null())
+        .cloned()
+        .unwrap_or_else(|| value.clone());
+    let snapshot = serde_json::from_value(snapshot_value).map_err(|error| error.to_string())?;
+
+    Ok(VelvaQrAuthPayload {
+        session,
+        snapshot,
+        playback_state,
+        peer_ip: None,
+    })
+}
+
+fn extract_playback_state(value: &serde_json::Value) -> Result<Option<VelvaPlaybackState>, String> {
+    let state_value = value
+        .get("playback_state")
+        .or_else(|| value.get("playbackState"))
+        .filter(|state| !state.is_null())
+        .or_else(|| value.get("track").map(|_| value))
+        .or_else(|| {
+            ["track_json", "trackJson"]
+                .iter()
+                .any(|key| value.get(key).is_some())
+                .then_some(value)
+        });
+    let Some(state_value) = state_value else {
+        return Ok(None);
+    };
+
+    let mut state_value = state_value.clone();
+    let is_track_handoff = state_value.get("track").is_some();
+    if let Some(fields) = state_value.as_object_mut() {
+        if !fields.contains_key("track_json") && !fields.contains_key("trackJson") {
+            if let Some(track) = fields.remove("track") {
+                let track_json = match track {
+                    serde_json::Value::String(track_json) => track_json,
+                    track => serde_json::to_string(&track).map_err(|error| error.to_string())?,
+                };
+                fields.insert(
+                    "track_json".to_string(),
+                    serde_json::Value::String(track_json),
+                );
+            }
+        }
+        if is_track_handoff {
+            fields.insert("is_playing".to_string(), serde_json::Value::Bool(true));
+            fields.insert(
+                "target_device_id".to_string(),
+                serde_json::Value::String("velva-desktop".to_string()),
+            );
+        }
+    }
+    normalize_epoch_timestamps(&mut state_value);
+    let Some(fields) = state_value.as_object_mut() else {
+        return Ok(None);
+    };
+    for (camel, snake) in [
+        ("userId", "user_id"),
+        ("deviceId", "device_id"),
+        ("deviceName", "device_name"),
+        ("trackJson", "track_json"),
+        ("positionMs", "position_ms"),
+        ("isPlaying", "is_playing"),
+        ("queueIndex", "queue_index"),
+        ("targetDeviceId", "target_device_id"),
+        ("updatedAt", "updated_at"),
+    ] {
+        if !fields.contains_key(snake) {
+            if let Some(value) = fields.remove(camel) {
+                fields.insert(snake.to_string(), value);
+            }
+        }
+    }
+
+    fields
+        .entry("user_id")
+        .or_insert_with(|| serde_json::Value::String(String::new()));
+    fields
+        .entry("device_id")
+        .or_insert_with(|| serde_json::Value::String("velva-harmonyos-lan".to_string()));
+    fields
+        .entry("device_name")
+        .or_insert_with(|| serde_json::Value::String("Velva HarmonyOS".to_string()));
+    fields
+        .entry("track_json")
+        .or_insert(serde_json::Value::Null);
+    fields
+        .entry("position_ms")
+        .or_insert(serde_json::Value::from(0));
+    fields
+        .entry("is_playing")
+        .or_insert(serde_json::Value::Bool(false));
+    fields
+        .entry("speed")
+        .or_insert(serde_json::Value::from(1.0));
+    fields
+        .entry("queue")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    fields
+        .entry("queue_index")
+        .or_insert(serde_json::Value::from(0));
+    fields
+        .entry("updated_at")
+        .or_insert_with(|| serde_json::Value::String(Utc::now().to_rfc3339()));
+    fields
+        .entry("target_device_id")
+        .or_insert(serde_json::Value::Null);
+
+    serde_json::from_value(state_value)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn should_preserve_pending_transfer(
+    pending: Option<&VelvaPlaybackState>,
+    incoming: &VelvaPlaybackState,
+) -> bool {
+    pending.is_some_and(|pending| {
+        pending.target_device_id.is_some() && incoming.target_device_id.is_none()
+    })
+}
+
+fn normalize_epoch_timestamps(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut invalid_timestamps = Vec::new();
+            for (key, field) in fields.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "updatedAt" | "updated_at" | "createdAt" | "created_at"
+                ) {
+                    if let Some(epoch_ms) = field.as_i64() {
+                        if let Some(timestamp) = chrono::DateTime::from_timestamp_millis(epoch_ms) {
+                            *field = serde_json::Value::String(timestamp.to_rfc3339());
+                        } else {
+                            invalid_timestamps.push(key.clone());
+                        }
+                    }
+                } else {
+                    normalize_epoch_timestamps(field);
+                }
+            }
+            for key in invalid_timestamps {
+                fields.remove(&key);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                normalize_epoch_timestamps(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn read_full_http_request(stream: &mut TcpStream) -> Option<String> {
+    const MAX_REQUEST_BYTES: usize = 512 * 1024;
+    let request = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        let (header_end, separator_len) = loop {
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break (end, 4);
+            }
+            if let Some(end) = bytes.windows(2).position(|window| window == b"\n\n") {
+                break (end, 2);
+            }
+            if bytes.len() >= MAX_REQUEST_BYTES {
+                return None;
+            }
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        };
+
+        let headers = String::from_utf8_lossy(&bytes[..header_end]);
+        let content_length = headers.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        });
+        if headers.lines().any(|line| {
+            line.split_once(':')
+                .map(|(name, value)| {
+                    name.trim().eq_ignore_ascii_case("content-length")
+                        && value.trim().parse::<usize>().is_err()
+                })
+                .unwrap_or(false)
+        }) {
+            return None;
+        }
+
+        if let Some(content_length) = content_length {
+            let body_start = header_end + separator_len;
+            let request_end = body_start.checked_add(content_length)?;
+            if request_end > MAX_REQUEST_BYTES {
+                return None;
+            }
+            while bytes.len() < request_end {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+            }
+            bytes.truncate(request_end);
+        }
+
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .ok()?;
+    request
 }
 
 /// Detecta la IP local de la tarjeta Wi-Fi/Ethernet en Linux usando un socket UDP sin enviar tráfico.
@@ -115,6 +395,8 @@ pub struct VelvaLanSyncServer {
     pub qr_uri: String,
     pub pending_auth: Arc<Mutex<Option<VelvaQrAuthPayload>>>,
     pub pending_playback: Arc<Mutex<Option<VelvaPlaybackState>>>,
+    pub local_playback: Arc<Mutex<Option<VelvaPlaybackState>>>,
+    pub last_peer_ip: Arc<Mutex<Option<String>>>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -125,17 +407,43 @@ impl VelvaLanSyncServer {
         device_name: String,
         pin: String,
         shared_snapshot: Arc<Mutex<VelvaSnapshot>>,
+        on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, VelvaSyncError> {
-        let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+        let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => listener,
+            Err(error) if port == 7474 && error.kind() == std::io::ErrorKind::AddrInUse => {
+                let mut fallback = None;
+                for fallback_port in 7475..=7484 {
+                    match TcpListener::bind(("0.0.0.0", fallback_port)).await {
+                        Ok(listener) => {
+                            fallback = Some(listener);
+                            break;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                match fallback {
+                    Some(listener) => listener,
+                    None => TcpListener::bind(("0.0.0.0", 0)).await?,
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
         let local_port = listener.local_addr()?.port();
         let lan_ip = detect_local_lan_ip();
         let addr = format!("{lan_ip}:{local_port}");
         let qr_uri = format!("velva://auth?host={lan_ip}:{local_port}&pin={pin}");
         let pending_auth: Arc<Mutex<Option<VelvaQrAuthPayload>>> = Arc::new(Mutex::new(None));
         let pending_auth_clone = Arc::clone(&pending_auth);
-        let pending_playback: Arc<Mutex<Option<VelvaPlaybackState>>> =
-            Arc::new(Mutex::new(None));
+        let pending_playback: Arc<Mutex<Option<VelvaPlaybackState>>> = Arc::new(Mutex::new(None));
         let pending_playback_clone = Arc::clone(&pending_playback);
+        let local_playback: Arc<Mutex<Option<VelvaPlaybackState>>> = Arc::new(Mutex::new(None));
+        let local_playback_clone = Arc::clone(&local_playback);
+        let last_peer_ip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let last_peer_ip_clone = Arc::clone(&last_peer_ip);
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
 
         let pin_clone = pin.clone();
@@ -144,30 +452,43 @@ impl VelvaLanSyncServer {
                 tokio::select! {
                     _ = &mut rx => break,
                     accept_res = listener.accept() => {
-                        let Ok((mut stream, _)) = accept_res else {
+                        let Ok((mut stream, peer_addr)) = accept_res else {
                             continue;
                         };
+                        let peer_ip = peer_addr.ip().to_string();
                         let dev = device_name.clone();
                         let expected_pin = pin_clone.clone();
                         let snap_arc = Arc::clone(&shared_snapshot);
                         let auth_arc = Arc::clone(&pending_auth_clone);
                         let playback_arc = Arc::clone(&pending_playback_clone);
+                        let local_playback_arc = Arc::clone(&local_playback_clone);
+                        let last_peer_ip_arc = Arc::clone(&last_peer_ip_clone);
+                        let on_activity = on_activity.clone();
 
                         tokio::spawn(async move {
-                            let mut buf = vec![0_u8; 512 * 1024];
-                            let Ok(n) = stream.read(&mut buf).await else {
+                            *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
+                            let Some(req_str) = read_full_http_request(&mut stream).await else {
                                 return;
                             };
-                            if n == 0 {
-                                return;
-                            }
-                            let req_str = String::from_utf8_lossy(&buf[..n]);
                             let mut lines = req_str.lines();
                             let first_line = lines.next().unwrap_or("");
                             let parts: Vec<&str> = first_line.split_whitespace().collect();
                             let method = parts.first().copied().unwrap_or("");
                             let raw_path = parts.get(1).copied().unwrap_or("");
                             let path = raw_path.split('?').next().unwrap_or(raw_path);
+                            if method == "POST"
+                                && matches!(
+                                    path,
+                                    "/velva/pair/auth"
+                                        | "/velva/pair/sync"
+                                        | "/velva/handoff"
+                                        | "/velva/playback/push"
+                                )
+                            {
+                                if let Some(on_activity) = &on_activity {
+                                    on_activity();
+                                }
+                            }
 
                             let mut pin_header = "";
                             for line in &req_str.lines().collect::<Vec<_>>() {
@@ -199,37 +520,68 @@ impl VelvaLanSyncServer {
                                     port: local_port,
                                 };
                                 ("200 OK", serde_json::to_string(&info).unwrap_or_default())
+                            } else if method == "GET"
+                                && matches!(path, "/velva/playback/state" | "/velva/pair/playback")
+                            {
+                                let mut guard = local_playback_arc.lock().await;
+                                let response = serde_json::to_string(&*guard).unwrap_or_default();
+                                if let Some(state) = guard.as_mut() {
+                                    if state.target_device_id.is_some() {
+                                        state.target_device_id = None;
+                                        state.is_playing = false;
+                                    }
+                                }
+                                ("200 OK", response)
                             } else if method == "POST" && path == "/velva/pair/auth" {
                                 if pin_header != expected_pin {
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
-                                } else if let Ok(payload) = serde_json::from_str::<VelvaQrAuthPayload>(body) {
+                                } else if let Ok(payload) = parse_qr_auth_payload(body) {
+                                    if let Some(state) = payload.playback_state.clone() {
+                                        *playback_arc.lock().await = Some(state);
+                                    }
                                     let mut guard = snap_arc.lock().await;
                                     let merged = VelvaSnapshot::merge(guard.clone(), payload.snapshot.clone());
                                     *guard = merged.clone();
                                     drop(guard);
 
+                                    let local_state = local_playback_arc.lock().await.clone();
                                     let mut auth_guard = auth_arc.lock().await;
                                     *auth_guard = Some(VelvaQrAuthPayload {
                                         session: payload.session,
                                         snapshot: merged.clone(),
+                                        playback_state: payload.playback_state,
+                                        peer_ip: Some(peer_ip.clone()),
                                     });
                                     let resp = VelvaPairSyncResponse {
                                         merged_snapshot: merged,
+                                        playback_state: local_state,
+                                        peer_ip: Some(peer_ip.clone()),
                                     };
                                     ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
                                 } else if let Ok(incoming_snap) = serde_json::from_str::<VelvaSnapshot>(body) {
+                                    let playback_state = serde_json::from_str::<serde_json::Value>(body)
+                                        .ok()
+                                        .and_then(|value| extract_playback_state(&value).ok().flatten());
+                                    if let Some(state) = playback_state.clone() {
+                                        *playback_arc.lock().await = Some(state);
+                                    }
                                     let mut guard = snap_arc.lock().await;
                                     let merged = VelvaSnapshot::merge(guard.clone(), incoming_snap);
                                     *guard = merged.clone();
                                     drop(guard);
 
+                                    let local_state = local_playback_arc.lock().await.clone();
                                     let mut auth_guard = auth_arc.lock().await;
                                     *auth_guard = Some(VelvaQrAuthPayload {
                                         session: None,
                                         snapshot: merged.clone(),
+                                        playback_state,
+                                        peer_ip: Some(peer_ip.clone()),
                                     });
                                     let resp = VelvaPairSyncResponse {
                                         merged_snapshot: merged,
+                                        playback_state: local_state,
+                                        peer_ip: Some(peer_ip.clone()),
                                     };
                                     ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
                                 } else {
@@ -238,30 +590,66 @@ impl VelvaLanSyncServer {
                             } else if method == "POST" && path == "/velva/pair/sync" {
                                 if pin_header != expected_pin {
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
-                                } else if let Ok(incoming) = serde_json::from_str::<VelvaSnapshot>(body) {
+                                } else if let Ok(payload) = parse_qr_auth_payload(body) {
+                                    let playback_state = payload.playback_state.clone();
+                                    if let Some(state) = playback_state.clone() {
+                                        *playback_arc.lock().await = Some(state);
+                                    }
                                     let mut guard = snap_arc.lock().await;
-                                    let merged = VelvaSnapshot::merge(guard.clone(), incoming);
+                                    let merged = VelvaSnapshot::merge(guard.clone(), payload.snapshot);
                                     *guard = merged.clone();
                                     drop(guard);
 
+                                    let local_state = local_playback_arc.lock().await.clone();
                                     let mut auth_guard = auth_arc.lock().await;
                                     *auth_guard = Some(VelvaQrAuthPayload {
-                                        session: None,
+                                        session: payload.session,
                                         snapshot: merged.clone(),
+                                        playback_state,
+                                        peer_ip: Some(peer_ip.clone()),
                                     });
                                     let resp = VelvaPairSyncResponse {
                                         merged_snapshot: merged,
+                                        playback_state: local_state,
+                                        peer_ip: Some(peer_ip.clone()),
                                     };
                                     ("200 OK", serde_json::to_string(&resp).unwrap_or_default())
                                 } else {
                                     ("400 Bad Request", r#"{"error":"Invalid snapshot JSON"}"#.to_string())
                                 }
+                            } else if method == "POST" && path == "/velva/handoff" {
+                                if pin_header != expected_pin {
+                                    ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
+                                } else if let Ok(Some(mut state)) =
+                                    serde_json::from_str::<serde_json::Value>(body)
+                                        .map_err(|error| error.to_string())
+                                        .and_then(|value| extract_playback_state(&value))
+                                {
+                                    state.is_playing = true;
+                                    state.target_device_id = Some("velva-desktop".to_string());
+                                    *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
+                                    let mut guard = playback_arc.lock().await;
+                                    *guard = Some(state);
+                                    ("200 OK", r#"{"ok":true}"#.to_string())
+                                } else {
+                                    ("400 Bad Request", r#"{"error":"Invalid handoff JSON"}"#.to_string())
+                                }
                             } else if method == "POST" && path == "/velva/playback/push" {
                                 if pin_header != expected_pin {
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
-                                } else if let Ok(state) = serde_json::from_str::<VelvaPlaybackState>(body) {
+                                } else if let Ok(Some(mut state)) = serde_json::from_str::<serde_json::Value>(body)
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|value| extract_playback_state(&value))
+                                {
+                                    *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
+                                    if state.target_device_id.is_some() {
+                                        state.is_playing = true;
+                                        state.target_device_id = Some("velva-desktop".to_string());
+                                    }
                                     let mut guard = playback_arc.lock().await;
-                                    *guard = Some(state);
+                                    if !should_preserve_pending_transfer(guard.as_ref(), &state) {
+                                        *guard = Some(state);
+                                    }
                                     ("200 OK", r#"{"ok":true}"#.to_string())
                                 } else {
                                     ("400 Bad Request", r#"{"error":"Invalid playback JSON"}"#.to_string())
@@ -288,6 +676,8 @@ impl VelvaLanSyncServer {
             qr_uri,
             pending_auth,
             pending_playback,
+            local_playback,
+            last_peer_ip,
             shutdown_tx: Some(tx),
         })
     }
@@ -356,4 +746,132 @@ pub async fn pair_and_sync_with_peer(
 
     let parsed = resp.json::<VelvaPairSyncResponse>().await?;
     Ok(parsed.merged_snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        extract_playback_state, parse_qr_auth_payload, read_full_http_request,
+        should_preserve_pending_transfer,
+    };
+    use crate::models::VelvaPlaybackState;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn qr_auth_payload_accepts_empty_session_and_epoch_timestamps() {
+        let payload = parse_qr_auth_payload(
+            r#"{"session":null,"snapshot":{"updatedAt":1700000000000,"playlists":[{"id":"p","name":"Playlist","createdAt":1700000000000,"updatedAt":1700000001000}]}}"#,
+        )
+        .expect("valid QR auth payload");
+
+        assert!(payload.session.is_none());
+        assert_eq!(
+            payload.snapshot.updated_at.timestamp_millis(),
+            1_700_000_000_000
+        );
+        assert_eq!(
+            payload.snapshot.playlists[0].created_at.timestamp_millis(),
+            1_700_000_000_000
+        );
+    }
+
+    #[test]
+    fn qr_auth_payload_accepts_snake_case_session_and_root_snapshot() {
+        let payload = parse_qr_auth_payload(
+            r#"{"session":{"access_token":"access","refresh_token":"refresh","user_id":"user"},"favorites":[],"playlists":[]}"#,
+        )
+        .expect("valid QR auth payload");
+
+        let session = payload.session.expect("non-empty session");
+        assert_eq!(session.access_token, "access");
+        assert_eq!(session.refresh_token.as_deref(), Some("refresh"));
+        assert_eq!(session.user_id, "user");
+        assert!(payload.snapshot.favorites.is_empty());
+    }
+
+    #[test]
+    fn qr_auth_payload_reads_camel_case_mobile_playback_state() {
+        let payload = parse_qr_auth_payload(
+            r#"{"session":{"accessToken":"","refreshToken":"","userId":""},"playbackState":{"userId":"user","deviceId":"velva-harmonyos-lan","deviceName":"Velva HarmonyOS","trackJson":"{\"id\":\"track\"}","positionMs":1200,"isPlaying":true,"speed":1.0,"updatedAt":1700000000000}}"#,
+        )
+        .expect("valid mobile playback payload");
+
+        assert!(payload.session.is_none());
+        let playback = payload.playback_state.expect("playback state");
+        assert_eq!(playback.device_id, "velva-harmonyos-lan");
+        assert!(playback.is_playing);
+        assert_eq!(playback.updated_at.timestamp_millis(), 1_700_000_000_000);
+    }
+
+    #[test]
+    fn track_wrapper_becomes_a_direct_desktop_handoff() {
+        let value = serde_json::json!({
+            "track": {"id": "track-1", "title": "Track"},
+            "deviceId": "velva-harmonyos-lan"
+        });
+        let state = extract_playback_state(&value)
+            .expect("valid playback wrapper")
+            .expect("playback state");
+
+        assert!(state.is_playing);
+        assert_eq!(state.target_device_id.as_deref(), Some("velva-desktop"));
+        assert!(state.track_json.as_deref().unwrap().contains("track-1"));
+    }
+
+    #[test]
+    fn pause_packet_does_not_replace_pending_transfer() {
+        let pending = VelvaPlaybackState {
+            user_id: String::new(),
+            device_id: String::new(),
+            device_name: String::new(),
+            track_json: None,
+            position_ms: 0,
+            is_playing: true,
+            speed: 1.0,
+            queue: Vec::new(),
+            queue_index: 0,
+            target_device_id: Some("velva-desktop".to_string()),
+            updated_at: chrono::Utc::now(),
+        };
+        let mut incoming = pending.clone();
+        incoming.is_playing = false;
+        incoming.target_device_id = None;
+        assert!(should_preserve_pending_transfer(Some(&pending), &incoming));
+        assert!(!should_preserve_pending_transfer(Some(&pending), &pending));
+        assert!(!should_preserve_pending_transfer(None, &incoming));
+    }
+
+    #[tokio::test]
+    async fn http_reader_waits_for_the_complete_content_length_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener address");
+        let body = r#"{"ok":"complete"}"#;
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connect test server");
+            let headers = format!(
+                "POST /auth HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(format!("{headers}{{\"ok\":").as_bytes())
+                .await
+                .expect("write partial body");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            stream
+                .write_all(b"\"complete\"}")
+                .await
+                .expect("write remaining body");
+        });
+
+        let (mut stream, _) = listener.accept().await.expect("accept client");
+        let request = read_full_http_request(&mut stream)
+            .await
+            .expect("complete request");
+        client.await.expect("client task");
+        assert!(request.ends_with(body));
+    }
 }

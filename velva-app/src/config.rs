@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use velva_core::models::VelvaTrackMix;
 use velva_core::{
     VelvaAudioQuality, VelvaEqPreset, VelvaMixCurve, VelvaRecommendationBundle, VelvaSession,
     VelvaSnapshot, VelvaTrack,
@@ -98,6 +99,7 @@ pub struct VelvaDesktopConfig {
     pub volume_normalization: bool,
     pub cache_limit_mb: u64,
     pub onboarding_seen: bool,
+    pub track_mixes: Vec<VelvaTrackMix>,
 }
 
 impl Default for VelvaDesktopConfig {
@@ -121,6 +123,7 @@ impl Default for VelvaDesktopConfig {
             volume_normalization: true,
             cache_limit_mb: 250,
             onboarding_seen: false,
+            track_mixes: Vec::new(),
         }
     }
 }
@@ -131,7 +134,11 @@ impl VelvaDesktopConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))?;
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
         Some(base.join("velva"))
     }
 
@@ -140,7 +147,11 @@ impl VelvaDesktopConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache")))?;
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })?;
         Some(base.join("velva"))
     }
 

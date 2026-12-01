@@ -186,7 +186,8 @@ impl VelvaCatalogClient {
     }
 
     pub async fn get_trending_tracks(&self) -> Result<Vec<VelvaTrack>, VelvaCatalogError> {
-        let slot = ((Utc::now().timestamp() / 10_800).unsigned_abs() as usize) % TRENDING_QUERIES.len();
+        let slot =
+            ((Utc::now().timestamp() / 10_800).unsigned_abs() as usize) % TRENDING_QUERIES.len();
         let q1 = TRENDING_QUERIES[slot];
         let q2 = TRENDING_QUERIES[(slot + 1) % TRENDING_QUERIES.len()];
 
@@ -248,10 +249,7 @@ impl VelvaCatalogClient {
         track: &VelvaTrack,
         quality: VelvaAudioQuality,
     ) -> Result<VelvaResolvedStream, VelvaCatalogError> {
-        if let Some(local_or_direct) = track
-            .stream_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
+        if let Some(local_or_direct) = track.stream_url.as_deref().filter(|s| !s.trim().is_empty())
         {
             let trimmed = local_or_direct.trim();
             let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
@@ -294,7 +292,9 @@ impl VelvaCatalogClient {
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let q = format!("{} {}", track.title, artist_part).trim().to_string();
+            let q = format!("{} {}", track.title, artist_part)
+                .trim()
+                .to_string();
             let found = self.search_youtube_tracks(&q).await?;
             found
                 .into_iter()
@@ -530,10 +530,7 @@ impl VelvaCatalogClient {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
             {
-                return Some((
-                    hls.to_string(),
-                    "application/vnd.apple.mpegurl".to_string(),
-                ));
+                return Some((hls.to_string(), "application/vnd.apple.mpegurl".to_string()));
             }
         }
 
@@ -1060,7 +1057,11 @@ impl VelvaCatalogClient {
             .and_then(|r| r.as_array())
         {
             for run in col2 {
-                let text = run.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+                let text = run
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if text.is_empty() || text == "•" || text == "," || text == "&" {
                     continue;
                 }
@@ -1104,7 +1105,8 @@ impl VelvaCatalogClient {
         if duration_ms == 0 {
             if let Some(fixed) = renderer.get("fixedColumns").and_then(|v| v.as_array()) {
                 for fc in fixed {
-                    if let Some(t) = fc.pointer("/musicResponsiveListItemFixedColumnRenderer/text") {
+                    if let Some(t) = fc.pointer("/musicResponsiveListItemFixedColumnRenderer/text")
+                    {
                         let txt = Self::extract_runs_text(t);
                         let dur = Self::parse_duration_text(&txt);
                         if dur > 0 {
@@ -1181,7 +1183,9 @@ impl VelvaCatalogClient {
 
         for item in contents {
             let Some(ppr) = item.get("playlistPanelVideoRenderer").or_else(|| {
-                item.pointer("/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer")
+                item.pointer(
+                    "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                )
             }) else {
                 continue;
             };
@@ -1297,12 +1301,16 @@ impl VelvaCatalogClient {
                         let flex = r.get("flexColumns").and_then(|v| v.as_array());
                         let name = flex
                             .and_then(|f| f.first())
-                            .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+                            .and_then(|c| {
+                                c.pointer("/musicResponsiveListItemFlexColumnRenderer/text")
+                            })
                             .map(Self::extract_runs_text)
                             .unwrap_or_default();
                         let subs = flex
                             .and_then(|f| f.get(1))
-                            .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+                            .and_then(|c| {
+                                c.pointer("/musicResponsiveListItemFlexColumnRenderer/text")
+                            })
                             .map(Self::extract_runs_text)
                             .unwrap_or_default();
                         let avatar = r
@@ -1508,11 +1516,20 @@ impl VelvaCatalogClient {
         }
 
         // 1. YouTube / YouTube Music
-        if url.contains("youtube.com") || url.contains("youtu.be") || url.starts_with("PL") || url.starts_with("OLAK") || url.starts_with("VL") {
+        if url.contains("youtube.com")
+            || url.contains("youtu.be")
+            || url.starts_with("PL")
+            || url.starts_with("OLAK")
+            || url.starts_with("VL")
+        {
             let list_id = if let Some((_, tail)) = url.split_once("list=") {
                 tail.split('&').next().unwrap_or(tail).trim().to_string()
             } else if let Some((_, tail)) = url.split_once("browse/") {
-                tail.split(['?', '/']).next().unwrap_or(tail).trim().to_string()
+                tail.split(['?', '/'])
+                    .next()
+                    .unwrap_or(tail)
+                    .trim()
+                    .to_string()
             } else {
                 url.to_string()
             };
@@ -1528,14 +1545,18 @@ impl VelvaCatalogClient {
         }
 
         // 2. Spotify (Playlist o Álbum público vía Embed JSON sin login ni API Key)
-        let (title, cover_url, queries) = if url.contains("spotify.com") || url.starts_with("spotify:") {
-            self.extract_spotify_embed_queries(url).await?
-        } else if url.contains("apple.com") {
-            // 3. Apple Music (ld+json / serialized-server-data)
-            self.extract_apple_music_queries(url).await?
-        } else {
-            return Err("URL no reconocida. Usa un enlace de Spotify, Apple Music o YouTube Music.".to_string());
-        };
+        let (title, cover_url, queries) =
+            if url.contains("spotify.com") || url.starts_with("spotify:") {
+                self.extract_spotify_embed_queries(url).await?
+            } else if url.contains("apple.com") {
+                // 3. Apple Music (ld+json / serialized-server-data)
+                self.extract_apple_music_queries(url).await?
+            } else {
+                return Err(
+                    "URL no reconocida. Usa un enlace de Spotify, Apple Music o YouTube Music."
+                        .to_string(),
+                );
+            };
 
         if queries.is_empty() {
             return Err("No se encontraron canciones públicas en ese enlace.".to_string());
@@ -1683,7 +1704,11 @@ impl VelvaCatalogClient {
         let mut queries = Vec::new();
         if let Some(list) = entity.get("trackList").and_then(|v| v.as_array()) {
             for item in list.iter().take(80) {
-                let t = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let t = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 let sub = item
                     .get("subtitle")
                     .and_then(|v| v.as_str())

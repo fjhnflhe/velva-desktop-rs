@@ -32,7 +32,8 @@ pub fn normalize_track_title(raw: &str) -> String {
     }
 
     // Quitar patrones feat., ft., " - "
-    s = s.replace("feat.", " ")
+    s = s
+        .replace("feat.", " ")
         .replace("ft.", " ")
         .replace(" - ", " ");
 
@@ -74,7 +75,9 @@ impl VelvaTasteProfile {
 
         // 1. Completa last_played_ms desde events
         for ev in events {
-            let entry = last_played_ms.entry(ev.track_id.clone()).or_insert(ev.timestamp);
+            let entry = last_played_ms
+                .entry(ev.track_id.clone())
+                .or_insert(ev.timestamp);
             if ev.timestamp > *entry {
                 *entry = ev.timestamp;
             }
@@ -83,7 +86,8 @@ impl VelvaTasteProfile {
         let mut raw_track_scores: HashMap<String, f64> = HashMap::new();
         let mut raw_artist_scores: HashMap<String, f64> = HashMap::new();
         let mut artist_names: HashMap<String, String> = HashMap::new();
-        let mut raw_slot_scores: [HashMap<String, f64>; 3] = [HashMap::new(), HashMap::new(), HashMap::new()];
+        let mut raw_slot_scores: [HashMap<String, f64>; 3] =
+            [HashMap::new(), HashMap::new(), HashMap::new()];
 
         for ev in events {
             if !ev.artist_name.is_empty() {
@@ -93,19 +97,25 @@ impl VelvaTasteProfile {
             let d_days = ((now_ms - ev.timestamp).max(0) as f64) / (1000.0 * 86400.0);
             let time_decay = (-VELVA_TASTE_LAMBDA * d_days).exp();
 
-            let bonus = if ev.completion_ratio >= 0.75 { 0.5 } else { 0.0 };
+            let bonus = if ev.completion_ratio >= 0.75 {
+                0.5
+            } else {
+                0.0
+            };
             let liked = if ev.liked { 3.8 } else { 0.0 };
             let playlist_added = if ev.playlist_added { 2.6 } else { 0.0 };
             let skipped = if ev.skipped { 2.6 } else { 0.0 };
 
-            let event_weight = time_decay
-                * (2.2 * ev.completion_ratio + bonus + liked + playlist_added - skipped);
+            let event_weight =
+                time_decay * (2.2 * ev.completion_ratio + bonus + liked + playlist_added - skipped);
 
             *raw_track_scores.entry(ev.track_id.clone()).or_insert(0.0) += event_weight;
             *raw_artist_scores.entry(ev.artist_id.clone()).or_insert(0.0) += event_weight;
 
             let slot = (ev.time_slot as usize) % 3;
-            *raw_slot_scores[slot].entry(ev.artist_id.clone()).or_insert(0.0) += event_weight;
+            *raw_slot_scores[slot]
+                .entry(ev.artist_id.clone())
+                .or_insert(0.0) += event_weight;
         }
 
         // Saturación firmada tanh en [-1, 1] (val/5.5 track, val/7.5 artist)
@@ -119,7 +129,8 @@ impl VelvaTasteProfile {
             artist_scores.insert(id.clone(), (val / 7.5).tanh());
         }
 
-        let mut slot_artist_scores: [HashMap<String, f64>; 3] = [HashMap::new(), HashMap::new(), HashMap::new()];
+        let mut slot_artist_scores: [HashMap<String, f64>; 3] =
+            [HashMap::new(), HashMap::new(), HashMap::new()];
         for slot in 0..3 {
             for (id, val) in &raw_slot_scores[slot] {
                 slot_artist_scores[slot].insert(id.clone(), (val / 7.5).tanh());
@@ -134,8 +145,15 @@ impl VelvaTasteProfile {
                 *total_from.entry(t.from_artist_id.clone()).or_insert(0) += t.count;
             }
             for t in external_transitions {
-                let denom = total_from.get(&t.from_artist_id).copied().unwrap_or(1).max(1) as f64;
-                trans_map.insert((t.from_artist_id.clone(), t.to_artist_id.clone()), t.count as f64 / denom);
+                let denom = total_from
+                    .get(&t.from_artist_id)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1) as f64;
+                trans_map.insert(
+                    (t.from_artist_id.clone(), t.to_artist_id.clone()),
+                    t.count as f64 / denom,
+                );
             }
         } else {
             // Inferir de eventos consecutivos ordenados temporalmente
@@ -144,7 +162,10 @@ impl VelvaTasteProfile {
             let mut raw_pairs: HashMap<(String, String), u64> = HashMap::new();
             let mut total_from: HashMap<String, u64> = HashMap::new();
             for window in sorted_events.windows(2) {
-                if window[0].artist_id != window[1].artist_id && !window[0].artist_id.is_empty() && !window[1].artist_id.is_empty() {
+                if window[0].artist_id != window[1].artist_id
+                    && !window[0].artist_id.is_empty()
+                    && !window[1].artist_id.is_empty()
+                {
                     let pair = (window[0].artist_id.clone(), window[1].artist_id.clone());
                     *raw_pairs.entry(pair).or_insert(0) += 1;
                     *total_from.entry(window[0].artist_id.clone()).or_insert(0) += 1;
@@ -174,7 +195,11 @@ impl VelvaTasteProfile {
                 }
             })
             .collect();
-        seed_candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        seed_candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         Self {
             track_scores,
@@ -217,7 +242,13 @@ impl VelvaTasteProfile {
 
         // S_ctx: Afinidad por franja horaria y transiciones de Markov
         let hour = Local::now().hour();
-        let slot = if hour < 12 { 0 } else if hour < 19 { 1 } else { 2 };
+        let slot = if hour < 12 {
+            0
+        } else if hour < 19 {
+            1
+        } else {
+            2
+        };
         let slot_aff = artist_browse
             .and_then(|b| self.slot_artist_scores[slot].get(b))
             .or_else(|| self.slot_artist_scores[slot].get(artist_name))
@@ -226,8 +257,12 @@ impl VelvaTasteProfile {
             .unwrap_or(0.0);
 
         let markov_aff = if let Some(last_a) = last_artist_id {
-            self.transitions.get(&(last_a.to_string(), artist_id.to_string()))
-                .or_else(|| self.transitions.get(&(last_a.to_string(), artist_name.to_string())))
+            self.transitions
+                .get(&(last_a.to_string(), artist_id.to_string()))
+                .or_else(|| {
+                    self.transitions
+                        .get(&(last_a.to_string(), artist_name.to_string()))
+                })
                 .copied()
                 .unwrap_or(0.0)
         } else {
@@ -237,7 +272,11 @@ impl VelvaTasteProfile {
 
         // Novelty: 1.0 si nunca escuchado, decrementa con score positivo previo
         let prev_score = self.track_scores.get(&track.id).copied().unwrap_or(0.0);
-        let novelty = if prev_score <= 0.0 { 1.0 } else { (1.0 - prev_score).max(0.1) };
+        let novelty = if prev_score <= 0.0 {
+            1.0
+        } else {
+            (1.0 - prev_score).max(0.1)
+        };
 
         // Fatiga exponencial: 1 - exp(-d_hours / 48.0) (24.0 en radio)
         let tau = if radio_mode { 24.0 } else { 48.0 };
@@ -257,7 +296,13 @@ impl VelvaTasteProfile {
         }
     }
 
-    pub fn score_for_you(&self, track: &VelvaTrack, g_sim: f64, now_ms: i64, is_fallback: bool) -> f64 {
+    pub fn score_for_you(
+        &self,
+        track: &VelvaTrack,
+        g_sim: f64,
+        now_ms: i64,
+        is_fallback: bool,
+    ) -> f64 {
         let base = self.score_candidate(track, g_sim, now_ms, false, None, None);
         let penalty = if is_fallback { 0.25 } else { 0.0 };
         let mut rng = rand::thread_rng();
@@ -273,7 +318,14 @@ impl VelvaTasteProfile {
         last_artist_id: Option<&str>,
         propagated_artist_aff: Option<f64>,
     ) -> f64 {
-        self.score_candidate(track, g_sim, now_ms, true, last_artist_id, propagated_artist_aff)
+        self.score_candidate(
+            track,
+            g_sim,
+            now_ms,
+            true,
+            last_artist_id,
+            propagated_artist_aff,
+        )
     }
 }
 
@@ -323,11 +375,7 @@ impl VelvaRecommendationEngine {
 
             let art_name = track.primary_artist_name().to_lowercase();
             // Ventana de 3 pistas sin repetir artista
-            let in_recent_window = recent_artists
-                .iter()
-                .rev()
-                .take(3)
-                .any(|a| a == &art_name);
+            let in_recent_window = recent_artists.iter().rev().take(3).any(|a| a == &art_name);
 
             if in_recent_window && ordered.len() > limit {
                 continue;
@@ -365,7 +413,15 @@ impl VelvaRecommendationEngine {
         fallback: &[VelvaTrack],
     ) -> VelvaRecommendationBundle {
         let empty_set = HashSet::new();
-        self.generate_recommendations_excluding(events, transitions, last_played_ms, catalog, fallback, &empty_set).await
+        self.generate_recommendations_excluding(
+            events,
+            transitions,
+            last_played_ms,
+            catalog,
+            fallback,
+            &empty_set,
+        )
+        .await
     }
 
     pub async fn generate_recommendations_excluding(
@@ -420,19 +476,27 @@ impl VelvaRecommendationEngine {
             let seed_browse = seed.browse_id.clone();
             join_set.spawn(async move {
                 let id_to_use = seed_browse.unwrap_or(seed_id);
-                let tracks = cat.fetch_radio_candidates(&id_to_use, 25).await.unwrap_or_default();
+                let tracks = cat
+                    .fetch_radio_candidates(&id_to_use, 25)
+                    .await
+                    .unwrap_or_default();
                 ("radio", tracks, None, 0.0)
             });
         }
 
         // 2. Hasta 2 perfiles de artistas top
-        let top_profile_artists: Vec<VelvaSeedArtist> = profile.top_artists.iter().take(2).cloned().collect();
+        let top_profile_artists: Vec<VelvaSeedArtist> =
+            profile.top_artists.iter().take(2).cloned().collect();
         for seed in &top_profile_artists {
             let cat = catalog.clone();
             let name = seed.name.clone();
             let browse = seed.browse_id.clone();
             join_set.spawn(async move {
-                let prof = cat.fetch_artist_profile(&name, browse.as_deref()).await.ok().flatten();
+                let prof = cat
+                    .fetch_artist_profile(&name, browse.as_deref())
+                    .await
+                    .ok()
+                    .flatten();
                 if let Some(p) = prof {
                     ("artist_profile", p.top_tracks, Some(p.related_artists), 0.0)
                 } else {
@@ -443,30 +507,23 @@ impl VelvaRecommendationEngine {
 
         // 3. Artistas relacionados a buscar
         let mut related_to_fetch = Vec::new();
+        let mut seed_radio_candidates = Vec::new();
         while let Some(res) = join_set.join_next().await {
-            if let Ok((kind, _tracks, rels, _)) = res {
-                if kind == "artist_profile" {
-                    if let Some(r_list) = rels {
-                        for r in r_list.into_iter().take(2) {
-                            related_to_fetch.push(r);
+            if let Ok((kind, tracks, rels, _)) = res {
+                match kind {
+                    "radio" => seed_radio_candidates.push(tracks),
+                    "artist_profile" => {
+                        if let Some(r_list) = rels {
+                            related_to_fetch.extend(r_list.into_iter().take(2));
                         }
                     }
+                    _ => {}
                 }
             }
         }
 
-        // Relanzar radio de semillas y perfiles + búsquedas de related
+        // Buscar artistas relacionados; las radios de semilla ya se descargaron arriba.
         let mut second_set = JoinSet::new();
-        for seed in &top_seeds {
-            let cat = catalog.clone();
-            let seed_id = seed.id.clone();
-            let seed_browse = seed.browse_id.clone();
-            second_set.spawn(async move {
-                let id_to_use = seed_browse.unwrap_or(seed_id);
-                let tracks = cat.fetch_radio_candidates(&id_to_use, 25).await.unwrap_or_default();
-                ("radio", tracks, 1.0)
-            });
-        }
 
         for rel in related_to_fetch.into_iter().take(2) {
             let cat = catalog.clone();
@@ -481,6 +538,13 @@ impl VelvaRecommendationEngine {
         // Recolectar candidatos
         let mut raw_candidates: Vec<(VelvaTrack, f64, f64)> = Vec::new(); // (track, g_sim, prop_aff)
         let mut hit_counts: HashMap<String, usize> = HashMap::new();
+        for tracks in seed_radio_candidates {
+            for (rank, track) in tracks.into_iter().enumerate() {
+                let g_sim = 1.0 / ((rank + 2) as f64).log2();
+                *hit_counts.entry(track.id.clone()).or_insert(0) += 1;
+                raw_candidates.push((track, g_sim, 1.0));
+            }
+        }
 
         while let Some(res) = second_set.join_next().await {
             if let Ok((_kind, tracks, aff)) = res {
@@ -499,7 +563,9 @@ impl VelvaRecommendationEngine {
             let multi_bonus = if hits >= 2 { 0.28 } else { 0.0 };
             let total_g = g_sim + multi_bonus;
 
-            let entry = candidate_map.entry(t.id.clone()).or_insert((t.clone(), total_g, aff));
+            let entry = candidate_map
+                .entry(t.id.clone())
+                .or_insert((t.clone(), total_g, aff));
             if total_g > entry.1 {
                 entry.1 = total_g;
             }
@@ -532,7 +598,9 @@ impl VelvaRecommendationEngine {
         // Sección Because Artist
         let because_seed = top_seeds.first();
         let because_artist_name = because_seed.map(|s| s.name.clone()).unwrap_or_default();
-        let because_artist_browse_id = because_seed.and_then(|s| s.browse_id.clone()).unwrap_or_default();
+        let because_artist_browse_id = because_seed
+            .and_then(|s| s.browse_id.clone())
+            .unwrap_or_default();
 
         let mut because_tracks = Vec::new();
         if let Some(seed) = because_seed {
@@ -591,15 +659,18 @@ impl VelvaRecommendationEngine {
 
         // 2 artistas relacionados en paralelo
         let mut rel_candidates: Vec<VelvaTrack> = Vec::new();
-        let parent_aff = profile.artist_scores.get(seed.primary_artist_id()).copied().unwrap_or(0.7);
+        let parent_aff = profile
+            .artist_scores
+            .get(seed.primary_artist_id())
+            .copied()
+            .unwrap_or(0.7);
 
         if let Some(prof) = artist_profile {
             let mut join_set = JoinSet::new();
             for rel in prof.related_artists.into_iter().take(2) {
                 let cat = catalog.clone();
-                join_set.spawn(async move {
-                    cat.search_tracks(&rel.name).await.unwrap_or_default()
-                });
+                join_set
+                    .spawn(async move { cat.search_tracks(&rel.name).await.unwrap_or_default() });
             }
             while let Some(res) = join_set.join_next().await {
                 if let Ok(tracks) = res {
@@ -616,7 +687,13 @@ impl VelvaRecommendationEngine {
                 continue;
             }
             let g_sim = 1.0 / ((rank + 2) as f64).log2();
-            let score = profile.score_radio_candidate(&t, g_sim, now_ms, Some(seed.primary_artist_id()), None);
+            let score = profile.score_radio_candidate(
+                &t,
+                g_sim,
+                now_ms,
+                Some(seed.primary_artist_id()),
+                None,
+            );
             scored_tracks.push((t, score));
         }
 
