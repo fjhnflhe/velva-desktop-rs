@@ -127,6 +127,7 @@ impl VelvaEqPreset {
 }
 
 const STREAM_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_AUDIO_STREAM_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECODE_RETRIES: usize = 4;
 
 pub fn snap_playback_speed(speed: f32) -> f32 {
@@ -216,14 +217,21 @@ impl VelvaSymphoniaSource {
 
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
-        let total_duration =
-            codec_params
-                .n_frames
-                .zip(codec_params.time_base)
-                .map(|(frames, tb)| {
-                    let t = tb.calc_time(frames);
-                    Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac)
-                });
+        let total_duration = codec_params
+            .n_frames
+            .zip(codec_params.time_base)
+            .and_then(|(frames, tb)| {
+                if tb.denom == 0 || tb.numer == 0 {
+                    return None;
+                }
+                let t = tb.calc_time(frames);
+                let frac = if t.frac.is_finite() {
+                    t.frac.clamp(0.0, 0.999_999_999)
+                } else {
+                    0.0
+                };
+                Duration::from_secs(t.seconds).checked_add(Duration::from_secs_f64(frac))
+            });
 
         let mut decoder = symphonia::default::get_codecs()
             .make(&codec_params, &DecoderOptions::default())
@@ -381,8 +389,9 @@ impl Source for VelvaSymphoniaSource {
                         self.buffer = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
                     }
                     self.buffer.copy_interleaved_ref(decoded);
-                    self.current_frame_offset =
-                        (samples_to_pass as usize * channels).min(self.buffer.len());
+                    self.current_frame_offset = (samples_to_pass as usize)
+                        .saturating_mul(channels)
+                        .min(self.buffer.len());
                     return Ok(());
                 }
             } else {

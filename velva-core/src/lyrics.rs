@@ -11,22 +11,22 @@ use crate::models::{
 
 fn time_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]").expect("time regex"))
+    RE.get_or_init(|| Regex::new(r"\[([0-9]{1,3}):([0-9]{2})(?:\.([0-9]{1,3}))?\]").expect("time regex"))
 }
 
 fn offset_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\[offset:\s*([+-]?\d+)\]").expect("offset regex"))
+    RE.get_or_init(|| Regex::new(r"(?i)\[offset:\s*([+-]?[0-9]+)\]").expect("offset regex"))
 }
 
 fn word_tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"<(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?>").expect("word tag regex"))
+    RE.get_or_init(|| Regex::new(r"<([0-9]{1,3}):([0-9]{2})(?:\.([0-9]{1,3}))?>").expect("word tag regex"))
 }
 
 fn lrc_detect_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]").expect("lrc detect regex"))
+    RE.get_or_init(|| Regex::new(r"\[[0-9]{1,3}:[0-9]{2}(?:\.[0-9]{1,3})?\]").expect("lrc detect regex"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -247,11 +247,20 @@ impl VelvaLyricsEngine {
         let Some(f) = frac else {
             return 0;
         };
-        let mut padded = f.to_string();
-        while padded.len() < 3 {
-            padded.push('0');
+        let mut ms: u64 = 0;
+        let mut count = 0;
+        for b in f.bytes().take(3) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            ms = ms * 10 + (b - b'0') as u64;
+            count += 1;
         }
-        padded[..3].parse::<u64>().unwrap_or(0)
+        while count < 3 {
+            ms *= 10;
+            count += 1;
+        }
+        ms
     }
 
     /// Parsea LRC estándar y Enhanced LRC (`[mm:ss.xx]`, `[offset:±ms]`, `<mm:ss.xxx>`).
@@ -267,7 +276,7 @@ impl VelvaLyricsEngine {
             if let Some(caps) = offset_re.captures(line.trim()) {
                 if let Some(m) = caps.get(1) {
                     if let Ok(parsed) = m.as_str().parse::<i64>() {
-                        lrc_offset_ms = parsed;
+                        lrc_offset_ms = parsed.clamp(-3_600_000, 3_600_000);
                     }
                 }
             }
@@ -292,7 +301,13 @@ impl VelvaLyricsEngine {
                     .and_then(|m| m.as_str().parse::<i64>().ok())
                     .unwrap_or(0);
                 let ms_frac = Self::parse_fraction_ms(caps.get(3).map(|m| m.as_str())) as i64;
-                let total_ms = ((mins * 60 + secs) * 1000 + ms_frac - lrc_offset_ms).max(0) as u64;
+                let total_ms = mins
+                    .saturating_mul(60)
+                    .saturating_add(secs)
+                    .saturating_mul(1000)
+                    .saturating_add(ms_frac)
+                    .saturating_sub(lrc_offset_ms)
+                    .max(0) as u64;
                 timestamps.push(total_ms);
             }
 
@@ -318,7 +333,9 @@ impl VelvaLyricsEngine {
 
                 for idx in 0..word_matches.len() {
                     let caps = &word_matches[idx];
-                    let full_match = caps.get(0).unwrap();
+                    let Some(full_match) = caps.get(0) else {
+                        continue;
+                    };
                     let w_mins = caps
                         .get(1)
                         .and_then(|m| m.as_str().parse::<i64>().ok())
@@ -328,8 +345,13 @@ impl VelvaLyricsEngine {
                         .and_then(|m| m.as_str().parse::<i64>().ok())
                         .unwrap_or(0);
                     let w_ms_frac = Self::parse_fraction_ms(caps.get(3).map(|m| m.as_str())) as i64;
-                    let word_start_ms =
-                        ((w_mins * 60 + w_secs) * 1000 + w_ms_frac - lrc_offset_ms).max(0) as u64;
+                    let word_start_ms = w_mins
+                        .saturating_mul(60)
+                        .saturating_add(w_secs)
+                        .saturating_mul(1000)
+                        .saturating_add(w_ms_frac)
+                        .saturating_sub(lrc_offset_ms)
+                        .max(0) as u64;
 
                     let content_start = full_match.end();
                     let content_end = if idx + 1 < word_matches.len() {

@@ -1,0 +1,22 @@
+# PROJECT_MAP.md
+
+- `Cargo.toml`: Workspace manifest (`velva-core`, `velva-app`) | Exports: workspace members
+- `ENV_STATUS.md`: Environment and build status notes | Exports: none
+- `HANDOFF.md`: Project handoff notes | Exports: none
+- `UI_SPEC.md`: Desktop UI specification | Exports: none
+- `velva-app/Cargo.toml`: Desktop GUI crate manifest | Exports: `velva-app`
+- `velva-app/src/main.rs`: Application entry point, egui app loop, background queue | Exports: `BgQueueState`
+- `velva-app/src/config.rs`: Desktop configuration and home cache persistence | Exports: `VelvaFontFamily`, `AccentTintMode`, `VelvaHomeCache`, `VelvaDesktopConfig`
+- `velva-app/src/icons.rs`: Custom vector icon definitions and painter | Exports: `VelvaIcon`, `paint_icon`
+- `velva-app/src/media.rs`: Cover art caching, ambient crossfade, color interpolation | Exports: `AMBIENT_CROSSFADE_MS`, `load_velva_window_icon`, `load_velva_logo_texture`, `CachedCover`, `AmbientCrossfadeState`, `VelvaMediaCache`, `lerp_color`
+- `velva-app/src/player_ui.rs`: Mini player, fullscreen player, devices popover, synced lyrics UI | Exports: `PlayerAction`, `paint_cover_halo`, `CoverSizePreset`, `PlayerUiState`, `format_duration`, `render_devices_popover`, `render_mini_player_dock`, `render_fullscreen_player`, `render_synced_lyrics_canvas`
+- `velva-app/src/theme.rs`: Theme tokens, spring physics, gradient/glow painting helpers | Exports: `Spring1D`, `VelvaTheme`, `cover_uv_rect`, `paint_feathered_rounded_rect`, `paint_rounded_gradient_rect`, `paint_radial_glow`
+- `velva-core/Cargo.toml`: Core library crate manifest | Exports: `velva-core`
+- `velva-core/src/lib.rs`: Core library module exports | Exports: `audio`, `catalog`, `intelligence`, `lyrics`, `models`, `supabase`, `sync`
+- `velva-core/src/audio.rs`: Audio playback engine, EQ presets, mix curves, speed control | Exports: `SUPPORTED_PLAYBACK_SPEEDS`, `VELVA_EQ_BAND_FREQS`, `VELVA_EQ_BAND_LABELS`, `VelvaMixCurve`, `VelvaEqPreset`, `snap_playback_speed`, `VelvaAudioError`, `VelvaAudioEngine`
+- `velva-core/src/catalog.rs`: Catalog API client and stream resolution | Exports: `VelvaCatalogError`, `VelvaStreamSource`, `VelvaResolvedStream`, `VelvaCatalogClient`
+- `velva-core/src/intelligence.rs`: Taste profile and recommendation engine | Exports: `VELVA_TASTE_LAMBDA`, `normalize_track_title`, `VelvaSeedArtist`, `VelvaTasteProfile`, `VelvaRecommendationEngine`
+- `velva-core/src/lyrics.rs`: Synced lyrics parsing and frame state engine | Exports: `VelvaLyricsFrameState`, `VelvaLyricsEngine`
+- `velva-core/src/models.rs`: Core domain models (tracks, playlists, lyrics, snapshots, session) | Exports: `VelvaTrack`, `VelvaCover`, `VelvaAudioQuality`, `VelvaPlaybackStatus`, `VelvaRepeatMode`, `VelvaParsedLyrics`, `VelvaPlaylist`, `VelvaArtistProfile`, `VelvaRecommendationBundle`, `VelvaTrackMix`, `VelvaSnapshot`, `VelvaSession`, `VelvaPlaybackState`
+- `velva-core/src/supabase.rs`: Supabase auth and snapshot sync client | Exports: `VELVA_SUPABASE_URL`, `VELVA_SUPABASE_KEY`, `VELVA_MAX_SNAPSHOT_BYTES`, `VelvaSupabaseError`, `VelvaUser`, `VelvaSupabaseClient`
+- `velva-core/src/sync.rs`: Archive export/import and LAN pairing/sync server | Exports: `VELVA_ARCHIVE_VERSION`, `VelvaSyncError`, `VelvaArchive`, `VelvaPairInfo`, `VelvaPairSyncResponse`, `VelvaQrAuthPayload`, `parse_qr_auth_payload`, `detect_local_lan_ip`, `generate_pairing_pin`, `generate_device_id`, `VelvaLanSyncServer`

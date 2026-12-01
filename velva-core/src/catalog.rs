@@ -252,19 +252,33 @@ impl VelvaCatalogClient {
         if let Some(local_or_direct) = track.stream_url.as_deref().filter(|s| !s.trim().is_empty())
         {
             let trimmed = local_or_direct.trim();
-            let is_http = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-            return Ok(VelvaResolvedStream {
-                url: trimmed.to_string(),
-                headers: None,
-                mime_type: None,
-                source: if is_http {
-                    VelvaStreamSource::Direct
-                } else {
-                    VelvaStreamSource::Local
-                },
-                initial_chunk: None,
-                content_length: None,
-            });
+            if trimmed.starts_with("https://") {
+                return Ok(VelvaResolvedStream {
+                    url: trimmed.to_string(),
+                    headers: None,
+                    mime_type: None,
+                    source: VelvaStreamSource::Direct,
+                    initial_chunk: None,
+                    content_length: None,
+                });
+            }
+            let is_valid_local = track.id.starts_with("local_")
+                && std::path::Path::new(trimmed)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp3" | "m4a" | "flac" | "wav" | "aac"))
+                    .unwrap_or(false)
+                && std::fs::metadata(trimmed).map(|m| m.is_file()).unwrap_or(false);
+            if is_valid_local {
+                return Ok(VelvaResolvedStream {
+                    url: trimmed.to_string(),
+                    headers: None,
+                    mime_type: None,
+                    source: VelvaStreamSource::Local,
+                    initial_chunk: None,
+                    content_length: None,
+                });
+            }
         }
 
         self.resolve_youtube_stream(track, quality).await
@@ -389,7 +403,11 @@ impl VelvaCatalogClient {
 
                 if let Ok(mut cache) = self.stream_cache.lock() {
                     if cache.len() >= STREAM_CACHE_MAX_ENTRIES {
-                        if let Some(oldest_key) = cache.keys().next().cloned() {
+                        if let Some(oldest_key) = cache
+                            .iter()
+                            .min_by_key(|(_, v)| v.expires_at)
+                            .map(|(k, _)| k.clone())
+                        {
                             cache.remove(&oldest_key);
                         }
                     }
@@ -1548,7 +1566,17 @@ impl VelvaCatalogClient {
         let (title, cover_url, queries) =
             if url.contains("spotify.com") || url.starts_with("spotify:") {
                 self.extract_spotify_embed_queries(url).await?
-            } else if url.contains("apple.com") {
+            } else if url
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split(['/', '?', '#']).next())
+                .map(|host| {
+                    matches!(
+                        host.to_ascii_lowercase().as_str(),
+                        "music.apple.com" | "embed.music.apple.com" | "itunes.apple.com"
+                    )
+                })
+                .unwrap_or(false)
+            {
                 // 3. Apple Music (ld+json / serialized-server-data)
                 self.extract_apple_music_queries(url).await?
             } else {
@@ -1661,7 +1689,7 @@ impl VelvaCatalogClient {
         }
 
         let embed_url = format!("https://open.spotify.com/embed/{kind}/{item_id}");
-        let html = self
+        let resp = self
             .http
             .get(&embed_url)
             .header(
@@ -1670,10 +1698,8 @@ impl VelvaCatalogClient {
             )
             .send()
             .await
-            .map_err(|e| format!("Error descargando Spotify Embed: {e}"))?
-            .text()
-            .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Error descargando Spotify Embed: {e}"))?;
+        let html = Self::read_response_text_capped(resp, 4 * 1024 * 1024).await?;
 
         // Extraer bloque <script id="__NEXT_DATA__" type="application/json">...</script>
         let json_str = html
@@ -1731,11 +1757,25 @@ impl VelvaCatalogClient {
         Ok((title, cover_url, queries))
     }
 
+    async fn read_response_text_capped(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err("La respuesta excede el tamaño máximo permitido (4 MiB).".to_string());
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
     async fn extract_apple_music_queries(
         &self,
         raw_url: &str,
     ) -> Result<(String, Option<String>, Vec<String>), String> {
-        let html = self
+        let resp = self
             .http
             .get(raw_url)
             .header(
@@ -1744,10 +1784,8 @@ impl VelvaCatalogClient {
             )
             .send()
             .await
-            .map_err(|e| format!("Error descargando Apple Music: {e}"))?
-            .text()
-            .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Error descargando Apple Music: {e}"))?;
+        let html = Self::read_response_text_capped(resp, 4 * 1024 * 1024).await?;
 
         let mut title = "Playlist de Apple Music".to_string();
         let mut cover_url: Option<String> = None;
