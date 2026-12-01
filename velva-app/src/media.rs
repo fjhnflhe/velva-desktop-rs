@@ -14,6 +14,22 @@ const VELVA_LOGO_BYTES: &[u8] = include_bytes!("../assets/velva_logo.jpg");
 pub const AMBIENT_CROSSFADE_MS: u64 = 800;
 const MAX_CACHED_THUMBS: usize = 192;
 const MAX_CACHED_FULL: usize = 4;
+const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const MAX_COVER_DIMENSION: u32 = 4096;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IN_FLIGHT: usize = 12;
+
+fn decode_image_safely(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_DIMENSION);
+    limits.max_image_height = Some(MAX_COVER_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    reader.decode().ok()
+}
 
 pub fn load_velva_window_icon() -> Option<IconData> {
     let img = image::load_from_memory(VELVA_LOGO_BYTES).ok()?;
@@ -249,7 +265,10 @@ impl VelvaMediaCache {
         if let Some(full) = self.full_covers.get(clean) {
             return Some(full.texture.clone());
         }
-        if !self.thumbs_in_flight.contains(clean) && !self.thumbs_failed.contains(clean) {
+        if !self.thumbs_in_flight.contains(clean)
+            && !self.thumbs_failed.contains(clean)
+            && (self.thumbs_in_flight.len() + self.full_in_flight.len()) < MAX_IN_FLIGHT
+        {
             self.thumbs_in_flight.insert(clean.to_string());
             let url_owned = clean.to_string();
             let http = self.http.clone();
@@ -282,7 +301,10 @@ impl VelvaMediaCache {
         if self.full_covers.contains_key(clean) {
             return self.full_covers.get(clean);
         }
-        if !self.full_in_flight.contains(clean) && !self.full_failed.contains(clean) {
+        if !self.full_in_flight.contains(clean)
+            && !self.full_failed.contains(clean)
+            && (self.thumbs_in_flight.len() + self.full_in_flight.len()) < MAX_IN_FLIGHT
+        {
             self.full_in_flight.insert(clean.to_string());
             let url_owned = clean.to_string();
             let http = self.http.clone();
@@ -493,24 +515,53 @@ async fn fetch_bytes_with_disk_cache(
     let bytes = if primary_url.starts_with("http://") || primary_url.starts_with("https://") {
         let mut data = None;
         if let Ok(resp) = http.get(primary_url).send().await {
-            if resp.status().is_success() {
-                data = resp.bytes().await.ok().map(|b| b.to_vec());
+            if resp.status().is_success()
+                && !resp
+                    .content_length()
+                    .is_some_and(|len| len > MAX_COVER_BYTES as u64)
+            {
+                if let Ok(b) = resp.bytes().await {
+                    if b.len() <= MAX_COVER_BYTES {
+                        data = Some(b.to_vec());
+                    }
+                }
             }
         }
         if data.is_none() && primary_url != fallback_url {
             if let Ok(resp) = http.get(fallback_url).send().await {
-                if resp.status().is_success() {
-                    data = resp.bytes().await.ok().map(|b| b.to_vec());
+                if resp.status().is_success()
+                    && !resp
+                        .content_length()
+                        .is_some_and(|len| len > MAX_COVER_BYTES as u64)
+                {
+                    if let Ok(b) = resp.bytes().await {
+                        if b.len() <= MAX_COVER_BYTES {
+                            data = Some(b.to_vec());
+                        }
+                    }
                 }
             }
         }
         data?
     } else {
-        let p = primary_url.to_string();
-        tokio::task::spawn_blocking(move || std::fs::read(&p).ok())
-            .await
-            .ok()
-            .flatten()?
+        let p = PathBuf::from(primary_url);
+        let ext_ok = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"));
+        if !ext_ok {
+            return None;
+        }
+        tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&p).ok()?;
+            if meta.len() > MAX_COVER_BYTES as u64 {
+                return None;
+            }
+            std::fs::read(&p).ok()
+        })
+        .await
+        .ok()
+        .flatten()?
     };
 
     if let Some(path) = cache_path {
@@ -535,7 +586,7 @@ async fn fetch_and_decode_thumb(http: &Client, url: &str) -> Option<ColorImage> 
     };
     let bytes = fetch_bytes_with_disk_cache(http, &target, &fallback, "t").await?;
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = decode_image_safely(&bytes)?;
         let resized = img
             .resize_to_fill(128, 128, FilterType::Triangle)
             .to_rgba8();
@@ -562,7 +613,7 @@ async fn fetch_and_decode_full(
     };
     let bytes = fetch_bytes_with_disk_cache(http, &target, &fallback, "f").await?;
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = decode_image_safely(&bytes)?;
         let main_rgba = img
             .resize_to_fill(420, 420, FilterType::Lanczos3)
             .to_rgba8();

@@ -233,7 +233,7 @@ impl VelvaLyricsEngine {
                 text: if line_text.trim().is_empty() {
                     "...".to_string()
                 } else {
-                    line_text
+                    crate::sanitize_display_text(&line_text)
                 },
                 words: if words.is_empty() { None } else { Some(words) },
             });
@@ -410,7 +410,7 @@ impl VelvaLyricsEngine {
                 result.push(VelvaSyncedLine {
                     time_ms: ts,
                     duration_ms: None,
-                    text: text_without_times.clone(),
+                    text: crate::sanitize_display_text(&text_without_times),
                     words: line_words,
                 });
             }
@@ -726,5 +726,27 @@ impl VelvaLyricsEngine {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn regression_vlv_prs_001_unicode_digits_in_lrc_must_not_panic() {
+        let input = "[offset:-9223372036854775808]\n[00:01.٠١] <00:01.０> test\n[00:02.50] ok";
+        let lines = VelvaLyricsEngine::parse_lrc(input);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "ok");
+    }
+
+    #[test]
+    fn regression_richsync_nan_and_negative_offsets_safe() {
+        let json = r#"[{"ts": -10.5, "te": -1.0, "l": [{"c": "hi", "o": -5.0}], "x": "hi"}]"#;
+        let _ = VelvaLyricsEngine::parse_richsync(json);
+        let lrc = "[offset:-999999999999]\n[00:01.00] hello";
+        let parsed = VelvaLyricsEngine::parse_lrc(lrc);
+        assert_eq!(parsed.len(), 1);
     }
 }

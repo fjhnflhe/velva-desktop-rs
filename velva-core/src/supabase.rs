@@ -56,10 +56,23 @@ impl Default for VelvaSupabaseClient {
 
 impl VelvaSupabaseClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let http = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let resolved_url = std::env::var("VELVA_SUPABASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| base_url.into());
+        let resolved_key = std::env::var("VELVA_SUPABASE_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| api_key.into());
         Self {
-            http: Client::new(),
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
+            http,
+            base_url: resolved_url.trim_end_matches('/').to_string(),
+            api_key: resolved_key,
         }
     }
 
@@ -120,9 +133,10 @@ impl VelvaSupabaseClient {
         &self,
         session: &VelvaSession,
     ) -> Result<Option<VelvaSnapshot>, VelvaSupabaseError> {
+        let encoded_user_id = urlencoding::encode(&session.user_id);
         let url = format!(
             "{}/rest/v1/user_sync_snapshots?user_id=eq.{}&select=user_id,snapshot,updated_at",
-            self.base_url, session.user_id
+            self.base_url, encoded_user_id
         );
         let resp = self
             .http
@@ -183,9 +197,10 @@ impl VelvaSupabaseClient {
         &self,
         session: &VelvaSession,
     ) -> Result<Option<VelvaPlaybackState>, VelvaSupabaseError> {
+        let encoded_user_id = urlencoding::encode(&session.user_id);
         let url = format!(
             "{}/rest/v1/user_playback_state?user_id=eq.{}&select=user_id,device_id,device_name,track_json,position_ms,is_playing,speed,queue,queue_index,target_device_id,updated_at&order=updated_at.desc&limit=1",
-            self.base_url, session.user_id
+            self.base_url, encoded_user_id
         );
         let resp = self
             .http
@@ -254,13 +269,20 @@ impl VelvaSupabaseClient {
     }
 
     fn enforce_size_limit(snapshot: &VelvaSnapshot) -> VelvaSnapshot {
+        let mut taste_profile = snapshot.taste_profile.clone();
+        if taste_profile.len() > 200 {
+            let mut entries: Vec<(String, f64)> = taste_profile.into_iter().collect();
+            entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            entries.truncate(200);
+            taste_profile = entries.into_iter().collect();
+        }
         let mut trimmed = VelvaSnapshot {
             favorites: snapshot.favorites.iter().take(200).cloned().collect(),
             playlists: snapshot.playlists.iter().take(50).cloned().collect(),
             history: snapshot.history.iter().take(100).cloned().collect(),
             transitions: snapshot.transitions.iter().take(100).cloned().collect(),
-            track_mixes: snapshot.track_mixes.clone(),
-            taste_profile: snapshot.taste_profile.clone(),
+            track_mixes: snapshot.track_mixes.iter().take(100).cloned().collect(),
+            taste_profile,
             updated_at: snapshot.updated_at,
         };
         let mut size = serde_json::to_string(&trimmed)
@@ -269,6 +291,20 @@ impl VelvaSupabaseClient {
         while size > VELVA_MAX_SNAPSHOT_BYTES && !trimmed.history.is_empty() {
             let half = trimmed.history.len() / 2;
             trimmed.history.truncate(half);
+            size = serde_json::to_string(&trimmed)
+                .map(|s| s.len())
+                .unwrap_or(0);
+        }
+        while size > VELVA_MAX_SNAPSHOT_BYTES && !trimmed.playlists.is_empty() {
+            let half = trimmed.playlists.len() / 2;
+            trimmed.playlists.truncate(half);
+            size = serde_json::to_string(&trimmed)
+                .map(|s| s.len())
+                .unwrap_or(0);
+        }
+        while size > VELVA_MAX_SNAPSHOT_BYTES && !trimmed.favorites.is_empty() {
+            let half = trimmed.favorites.len() / 2;
+            trimmed.favorites.truncate(half);
             size = serde_json::to_string(&trimmed)
                 .map(|s| s.len())
                 .unwrap_or(0);

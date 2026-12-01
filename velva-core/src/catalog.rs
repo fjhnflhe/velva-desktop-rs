@@ -1094,12 +1094,12 @@ impl VelvaCatalogClient {
                     if page_type == "MUSIC_PAGE_TYPE_ALBUM" || browse_id.starts_with("MPRE") {
                         album = Some(VelvaTrackAlbum {
                             id: browse_id.to_string(),
-                            title: text.to_string(),
+                            title: crate::sanitize_display_text(text),
                         });
                     } else {
                         artists.push(VelvaTrackArtist {
                             id: browse_id.to_string(),
-                            name: text.to_string(),
+                            name: crate::sanitize_display_text(text),
                             browse_id: Some(browse_id.to_string()),
                         });
                     }
@@ -1140,7 +1140,7 @@ impl VelvaCatalogClient {
 
         Some(VelvaTrack {
             id: video_id,
-            title,
+            title: crate::sanitize_display_text(&title),
             artists,
             album,
             duration_ms,

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::models::{VelvaArtistTransition, VelvaPlaybackState, VelvaSession, VelvaSnapshot};
 
@@ -59,6 +60,15 @@ impl VelvaArchive {
     }
 
     pub fn import_from_file(path: impl AsRef<Path>) -> Result<Self, VelvaSyncError> {
+        let path = path.as_ref();
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Archive file exceeds 16 MiB limit",
+            )
+            .into());
+        }
         let raw = std::fs::read_to_string(path)?;
         let archive = serde_json::from_str::<Self>(&raw)?;
         Ok(archive)
@@ -156,6 +166,36 @@ pub fn parse_qr_auth_payload(body: &str) -> Result<VelvaQrAuthPayload, String> {
     })
 }
 
+fn sanitize_track_json(raw: &str) -> String {
+    let Ok(mut track_val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    if let Some(obj) = track_val.as_object_mut() {
+        for key in ["streamUrl", "stream_url"] {
+            if let Some(val) = obj.get(key) {
+                let is_https = val.as_str().map(|s| s.starts_with("https://")).unwrap_or(false);
+                if !is_https {
+                    obj.remove(key);
+                }
+            }
+        }
+    }
+    serde_json::to_string(&track_val).unwrap_or_else(|_| raw.to_string())
+}
+
+fn constant_time_pin_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let max_len = a_bytes.len().max(b_bytes.len());
+    let mut diff = (a_bytes.len() ^ b_bytes.len()) as u8;
+    for i in 0..max_len {
+        let ab = a_bytes.get(i).copied().unwrap_or(0);
+        let bb = b_bytes.get(i).copied().unwrap_or(0);
+        diff |= ab ^ bb;
+    }
+    diff == 0
+}
+
 fn extract_playback_state(value: &serde_json::Value) -> Result<Option<VelvaPlaybackState>, String> {
     let state_value = value
         .get("playback_state")
@@ -215,6 +255,9 @@ fn extract_playback_state(value: &serde_json::Value) -> Result<Option<VelvaPlayb
                 fields.insert(snake.to_string(), value);
             }
         }
+    }
+    if let Some(serde_json::Value::String(track_json)) = fields.get_mut("track_json") {
+        *track_json = sanitize_track_json(track_json);
     }
 
     fields
@@ -338,6 +381,15 @@ async fn read_full_http_request(stream: &mut TcpStream) -> Option<String> {
         }) {
             return None;
         }
+        let is_post = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().next())
+            .map(|m| m.eq_ignore_ascii_case("POST"))
+            .unwrap_or(false);
+        if is_post && content_length.is_none() {
+            return None;
+        }
 
         if let Some(content_length) = content_length {
             let body_start = header_end + separator_len;
@@ -444,6 +496,8 @@ impl VelvaLanSyncServer {
         let local_playback_clone = Arc::clone(&local_playback);
         let last_peer_ip: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let last_peer_ip_clone = Arc::clone(&last_peer_ip);
+        let conn_semaphore = Arc::new(Semaphore::new(16));
+        let failed_pin_attempts = Arc::new(AtomicU32::new(0));
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
 
         let pin_clone = pin.clone();
@@ -455,6 +509,9 @@ impl VelvaLanSyncServer {
                         let Ok((mut stream, peer_addr)) = accept_res else {
                             continue;
                         };
+                        let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                            continue;
+                        };
                         let peer_ip = peer_addr.ip().to_string();
                         let dev = device_name.clone();
                         let expected_pin = pin_clone.clone();
@@ -463,10 +520,11 @@ impl VelvaLanSyncServer {
                         let playback_arc = Arc::clone(&pending_playback_clone);
                         let local_playback_arc = Arc::clone(&local_playback_clone);
                         let last_peer_ip_arc = Arc::clone(&last_peer_ip_clone);
+                        let failed_attempts_arc = Arc::clone(&failed_pin_attempts);
                         let on_activity = on_activity.clone();
 
                         tokio::spawn(async move {
-                            *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
+                            let _permit = permit;
                             let Some(req_str) = read_full_http_request(&mut stream).await else {
                                 return;
                             };
@@ -491,13 +549,19 @@ impl VelvaLanSyncServer {
                             }
 
                             let mut pin_header = "";
+                            let mut has_browser_origin = false;
                             for line in &req_str.lines().collect::<Vec<_>>() {
                                 if line.trim().is_empty() {
                                     break;
                                 }
                                 if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("x-velva-pin") {
+                                    let key = k.trim();
+                                    if key.eq_ignore_ascii_case("x-velva-pin") {
                                         pin_header = v.trim();
+                                    } else if key.eq_ignore_ascii_case("origin")
+                                        || key.eq_ignore_ascii_case("sec-fetch-mode")
+                                    {
+                                        has_browser_origin = true;
                                     }
                                 }
                             }
@@ -513,7 +577,9 @@ impl VelvaLanSyncServer {
                                 .map(|(_, b)| b)
                                 .unwrap_or("");
 
-                            let (status, resp_body) = if method == "GET" && path == "/velva/pair/info" {
+                            let (status, resp_body) = if has_browser_origin {
+                                ("403 Forbidden", r#"{"error":"Cross-origin requests are forbidden"}"#.to_string())
+                            } else if method == "GET" && path == "/velva/pair/info" {
                                 let info = VelvaPairInfo {
                                     app: "Velva".to_string(),
                                     device_name: dev,
@@ -523,19 +589,48 @@ impl VelvaLanSyncServer {
                             } else if method == "GET"
                                 && matches!(path, "/velva/playback/state" | "/velva/pair/playback")
                             {
-                                let mut guard = local_playback_arc.lock().await;
-                                let response = serde_json::to_string(&*guard).unwrap_or_default();
-                                if let Some(state) = guard.as_mut() {
-                                    if state.target_device_id.is_some() {
-                                        state.target_device_id = None;
-                                        state.is_playing = false;
+                                let is_known_peer = last_peer_ip_arc
+                                    .lock()
+                                    .await
+                                    .as_deref()
+                                    .map(|ip| ip == peer_ip)
+                                    .unwrap_or(false);
+                                if failed_attempts_arc.load(Ordering::Relaxed) >= 5 && !is_known_peer {
+                                    ("429 Too Many Requests", r#"{"error":"Too many failed PIN attempts"}"#.to_string())
+                                } else if !is_known_peer && !constant_time_pin_eq(pin_header, &expected_pin) {
+                                    if !pin_header.is_empty() {
+                                        failed_attempts_arc.fetch_add(1, Ordering::Relaxed);
                                     }
+                                    ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
+                                } else {
+                                    if constant_time_pin_eq(pin_header, &expected_pin) {
+                                        failed_attempts_arc.store(0, Ordering::Relaxed);
+                                    }
+                                    let mut guard = local_playback_arc.lock().await;
+                                    let sanitized = guard.as_ref().map(|state| {
+                                        let mut s = state.clone();
+                                        s.user_id.clear();
+                                        s.track_json = s.track_json.as_deref().map(sanitize_track_json);
+                                        s
+                                    });
+                                    let response = serde_json::to_string(&sanitized).unwrap_or_default();
+                                    if let Some(state) = guard.as_mut() {
+                                        if state.target_device_id.is_some() {
+                                            state.target_device_id = None;
+                                            state.is_playing = false;
+                                        }
+                                    }
+                                    ("200 OK", response)
                                 }
-                                ("200 OK", response)
                             } else if method == "POST" && path == "/velva/pair/auth" {
-                                if pin_header != expected_pin {
+                                if failed_attempts_arc.load(Ordering::Relaxed) >= 5 {
+                                    ("429 Too Many Requests", r#"{"error":"Too many failed PIN attempts"}"#.to_string())
+                                } else if !constant_time_pin_eq(pin_header, &expected_pin) {
+                                    failed_attempts_arc.fetch_add(1, Ordering::Relaxed);
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
                                 } else if let Ok(payload) = parse_qr_auth_payload(body) {
+                                    failed_attempts_arc.store(0, Ordering::Relaxed);
+                                    *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
                                     if let Some(state) = payload.playback_state.clone() {
                                         *playback_arc.lock().await = Some(state);
                                     }
@@ -588,9 +683,14 @@ impl VelvaLanSyncServer {
                                     ("400 Bad Request", r#"{"error":"Invalid auth JSON"}"#.to_string())
                                 }
                             } else if method == "POST" && path == "/velva/pair/sync" {
-                                if pin_header != expected_pin {
+                                if failed_attempts_arc.load(Ordering::Relaxed) >= 5 {
+                                    ("429 Too Many Requests", r#"{"error":"Too many failed PIN attempts"}"#.to_string())
+                                } else if !constant_time_pin_eq(pin_header, &expected_pin) {
+                                    failed_attempts_arc.fetch_add(1, Ordering::Relaxed);
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
                                 } else if let Ok(payload) = parse_qr_auth_payload(body) {
+                                    failed_attempts_arc.store(0, Ordering::Relaxed);
+                                    *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
                                     let playback_state = payload.playback_state.clone();
                                     if let Some(state) = playback_state.clone() {
                                         *playback_arc.lock().await = Some(state);
@@ -618,13 +718,17 @@ impl VelvaLanSyncServer {
                                     ("400 Bad Request", r#"{"error":"Invalid snapshot JSON"}"#.to_string())
                                 }
                             } else if method == "POST" && path == "/velva/handoff" {
-                                if pin_header != expected_pin {
+                                if failed_attempts_arc.load(Ordering::Relaxed) >= 5 {
+                                    ("429 Too Many Requests", r#"{"error":"Too many failed PIN attempts"}"#.to_string())
+                                } else if !constant_time_pin_eq(pin_header, &expected_pin) {
+                                    failed_attempts_arc.fetch_add(1, Ordering::Relaxed);
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
                                 } else if let Ok(Some(mut state)) =
                                     serde_json::from_str::<serde_json::Value>(body)
                                         .map_err(|error| error.to_string())
                                         .and_then(|value| extract_playback_state(&value))
                                 {
+                                    failed_attempts_arc.store(0, Ordering::Relaxed);
                                     state.is_playing = true;
                                     state.target_device_id = Some("velva-desktop".to_string());
                                     *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
@@ -635,12 +739,16 @@ impl VelvaLanSyncServer {
                                     ("400 Bad Request", r#"{"error":"Invalid handoff JSON"}"#.to_string())
                                 }
                             } else if method == "POST" && path == "/velva/playback/push" {
-                                if pin_header != expected_pin {
+                                if failed_attempts_arc.load(Ordering::Relaxed) >= 5 {
+                                    ("429 Too Many Requests", r#"{"error":"Too many failed PIN attempts"}"#.to_string())
+                                } else if !constant_time_pin_eq(pin_header, &expected_pin) {
+                                    failed_attempts_arc.fetch_add(1, Ordering::Relaxed);
                                     ("401 Unauthorized", r#"{"error":"Invalid pairing PIN"}"#.to_string())
                                 } else if let Ok(Some(mut state)) = serde_json::from_str::<serde_json::Value>(body)
                                     .map_err(|error| error.to_string())
                                     .and_then(|value| extract_playback_state(&value))
                                 {
+                                    failed_attempts_arc.store(0, Ordering::Relaxed);
                                     *last_peer_ip_arc.lock().await = Some(peer_ip.clone());
                                     if state.target_device_id.is_some() {
                                         state.is_playing = true;

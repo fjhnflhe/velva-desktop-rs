@@ -12,22 +12,33 @@ use crate::models::{
 pub const VELVA_TASTE_LAMBDA: f64 = std::f64::consts::LN_2 / 14.0;
 
 pub fn normalize_track_title(raw: &str) -> String {
-    let mut s = raw.to_lowercase();
-    // Quitar contenido entre paréntesis (...) y corchetes [...]
-    while let Some(start) = s.find('(') {
-        if let Some(end) = s[start..].find(')') {
-            s.replace_range(start..=start + end, " ");
-        } else {
-            s.truncate(start);
-            break;
-        }
-    }
-    while let Some(start) = s.find('[') {
-        if let Some(end) = s[start..].find(']') {
-            s.replace_range(start..=start + end, " ");
-        } else {
-            s.truncate(start);
-            break;
+    let lower = raw.to_lowercase();
+    // Quitar contenido entre paréntesis (...) y corchetes [...] en O(N)
+    let mut s = String::with_capacity(lower.len());
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    for ch in lower.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    if paren_depth == 0 && bracket_depth == 0 {
+                        s.push(' ');
+                    }
+                }
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                    if paren_depth == 0 && bracket_depth == 0 {
+                        s.push(' ');
+                    }
+                }
+            }
+            _ if paren_depth == 0 && bracket_depth == 0 => s.push(ch),
+            _ => {}
         }
     }
 

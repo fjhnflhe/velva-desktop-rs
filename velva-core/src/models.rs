@@ -357,6 +357,7 @@ impl VelvaSnapshot {
         track_mixes.sort_by(|a, b| {
             (&a.from_track_id, &a.to_track_id).cmp(&(&b.from_track_id, &b.to_track_id))
         });
+        track_mixes.truncate(200);
 
         // 1. Favoritos: unión deduplicada preservando el orden del más reciente
         let mut fav_seen = HashSet::new();
@@ -386,15 +387,22 @@ impl VelvaSnapshot {
                 continue;
             }
             if let Some(existing) = pl_map.get_mut(&old_pl.id) {
+                let mut seen: HashSet<String> = existing.track_ids.iter().cloned().collect();
                 for tid in old_pl.track_ids {
-                    if !existing.track_ids.contains(&tid) {
+                    if existing.track_ids.len() >= 2000 {
+                        break;
+                    }
+                    if seen.insert(tid.clone()) {
                         existing.track_ids.push(tid);
                     }
                 }
+                existing.track_ids.truncate(2000);
                 existing.track_count = existing.track_ids.len().max(existing.track_count);
             } else {
-                pl_order.push(old_pl.id.clone());
-                pl_map.insert(old_pl.id.clone(), old_pl);
+                let mut pl = old_pl;
+                pl.track_ids.truncate(2000);
+                pl_order.push(pl.id.clone());
+                pl_map.insert(pl.id.clone(), pl);
             }
         }
         let playlists = pl_order
@@ -445,6 +453,12 @@ impl VelvaSnapshot {
         let mut taste_profile = older.taste_profile;
         for (k, v) in newer.taste_profile {
             taste_profile.insert(k, v);
+        }
+        if taste_profile.len() > 500 {
+            let mut entries: Vec<(String, f64)> = taste_profile.into_iter().collect();
+            entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            entries.truncate(500);
+            taste_profile = entries.into_iter().collect();
         }
 
         VelvaSnapshot {

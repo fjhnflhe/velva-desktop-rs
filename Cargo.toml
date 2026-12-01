@@ -13,3 +13,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "warn"
+large_futures = "warn"
+todo = "warn"
+unimplemented = "warn"

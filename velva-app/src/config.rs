@@ -171,14 +171,75 @@ impl VelvaDesktopConfig {
         Some(Self::cache_dir()?.join("home_cache.json"))
     }
 
+fn bak_path_for(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+fn atomic_write_file(
+    path: &std::path::Path,
+    content: &[u8],
+    secret_mode: bool,
+    keep_bak: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if secret_mode {
+                opts.mode(0o600);
+            } else {
+                opts.mode(0o600);
+            }
+        }
+        opts.open(&tmp_path)?
+    };
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+
+    if keep_bak && path.exists() {
+        let _ = std::fs::copy(path, Self::bak_path_for(path));
+    }
+
+    std::fs::rename(&tmp_path, path)
+}
+
     pub fn load() -> Self {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut cfg: Self = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .or_else(|| {
+                std::fs::read_to_string(Self::bak_path_for(&path))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+            })
+            .unwrap_or_default();
         if cfg.device_id.trim().is_empty() {
             cfg.device_id = velva_core::generate_device_id();
         }
@@ -197,29 +258,29 @@ impl VelvaDesktopConfig {
         let Some(path) = Self::config_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let _ = Self::atomic_write_file(&path, json.as_bytes(), false, true);
         }
     }
 
     pub fn load_snapshot() -> Option<VelvaSnapshot> {
         let path = Self::snapshot_path()?;
-        let raw = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .or_else(|| {
+                std::fs::read_to_string(Self::bak_path_for(&path))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+            })
     }
 
     pub fn save_snapshot(snapshot: &VelvaSnapshot) {
         let Some(path) = Self::snapshot_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string(snapshot) {
-            let _ = std::fs::write(path, json);
+            let _ = Self::atomic_write_file(&path, json.as_bytes(), false, true);
         }
     }
 
@@ -234,11 +295,8 @@ impl VelvaDesktopConfig {
         let Some(path) = Self::session_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string(session) {
-            let _ = std::fs::write(path, json);
+            let _ = Self::atomic_write_file(&path, json.as_bytes(), true, false);
         }
     }
 
@@ -258,11 +316,8 @@ impl VelvaDesktopConfig {
         let Some(path) = Self::home_cache_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string(cache) {
-            let _ = std::fs::write(path, json);
+            let _ = Self::atomic_write_file(&path, json.as_bytes(), false, false);
         }
     }
 

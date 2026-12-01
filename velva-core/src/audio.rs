@@ -444,9 +444,16 @@ impl BiquadFilter {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        if !y.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        let z1 = self.b1 * x - self.a1 * y + self.z2;
+        let z2 = self.b2 * x - self.a2 * y;
+        self.z1 = if z1.abs() < 1.0e-20 { 0.0 } else { z1 };
+        self.z2 = if z2.abs() < 1.0e-20 { 0.0 } else { z2 };
         y
     }
 
@@ -495,7 +502,7 @@ impl OnePoleBandTracker {
 
 struct VelvaEqSource<S> {
     inner: S,
-    eq_gains: Arc<Mutex<[f32; 5]>>,
+    eq_gains: Arc<[AtomicU32; 5]>,
     eq_version: Arc<AtomicU64>,
     spectrum_atomics: Arc<[AtomicU32; 3]>,
     spectrum_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -509,21 +516,22 @@ struct VelvaEqSource<S> {
     cached_version: u64,
     cached_rate: u32,
     bypass: bool,
-    filters: Vec<[BiquadFilter; 5]>,
+    filters: [[BiquadFilter; 5]; 8],
+    channels: usize,
     channel_idx: usize,
 }
 
 impl<S: Source<Item = i16>> VelvaEqSource<S> {
     fn new(
         inner: S,
-        eq_gains: Arc<Mutex<[f32; 5]>>,
+        eq_gains: Arc<[AtomicU32; 5]>,
         eq_version: Arc<AtomicU64>,
         spectrum_atomics: Arc<[AtomicU32; 3]>,
         spectrum_enabled: Arc<std::sync::atomic::AtomicBool>,
         lpf_cutoff_bits: Arc<AtomicU32>,
         norm_gain: f32,
     ) -> Self {
-        let ch = inner.channels().max(1) as usize;
+        let ch = (inner.channels() as usize).clamp(1, 8);
         let rate = inner.sample_rate().max(1);
         let mut src = Self {
             inner,
@@ -541,7 +549,8 @@ impl<S: Source<Item = i16>> VelvaEqSource<S> {
             cached_version: u64::MAX,
             cached_rate: rate,
             bypass: true,
-            filters: vec![[BiquadFilter::default(); 5]; ch],
+            filters: [[BiquadFilter::default(); 5]; 8],
+            channels: ch,
             channel_idx: 0,
         };
         src.sync_coeffs();
@@ -551,17 +560,21 @@ impl<S: Source<Item = i16>> VelvaEqSource<S> {
     fn sync_coeffs(&mut self) {
         let ver = self.eq_version.load(Ordering::Acquire);
         let rate = self.inner.sample_rate().max(1);
-        let ch = self.inner.channels().max(1) as usize;
-        if ver == self.cached_version && rate == self.cached_rate && ch == self.filters.len() {
+        let ch = (self.inner.channels() as usize).clamp(1, 8);
+        if ver == self.cached_version && rate == self.cached_rate && ch == self.channels {
             return;
         }
-        if ch != self.filters.len() {
-            self.filters.resize(ch, [BiquadFilter::default(); 5]);
-        }
-        let gains = self.eq_gains.lock().map(|g| *g).unwrap_or([0.0; 5]);
+        self.channels = ch;
+        let gains = [
+            f32::from_bits(self.eq_gains[0].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[1].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[2].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[3].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[4].load(Ordering::Relaxed)),
+        ];
         self.bypass = gains.iter().all(|g| g.abs() < 0.05);
         if !self.bypass {
-            for ch_filters in &mut self.filters {
+            for ch_filters in &mut self.filters[..self.channels] {
                 for (band_idx, filter) in ch_filters.iter_mut().enumerate() {
                     filter.set_peaking(
                         rate as f32,
@@ -589,7 +602,7 @@ impl<S: Source<Item = i16>> Iterator for VelvaEqSource<S> {
                 self.sync_coeffs();
             }
         }
-        let ch_count = self.filters.len().max(1);
+        let ch_count = self.channels.max(1);
         let ch = self.channel_idx % ch_count;
         self.channel_idx = (self.channel_idx + 1) % ch_count;
 
@@ -699,7 +712,7 @@ pub struct VelvaAudioEngine {
     sink: Arc<Mutex<Option<Sink>>>,
     active_lpf_cutoff: Arc<Mutex<Arc<AtomicU32>>>,
     state: Arc<Mutex<AudioSharedState>>,
-    eq_gains: Arc<Mutex<[f32; 5]>>,
+    eq_gains: Arc<[AtomicU32; 5]>,
     eq_version: Arc<AtomicU64>,
     spectrum_atomics: Arc<[AtomicU32; 3]>,
     spectrum_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -759,7 +772,13 @@ impl VelvaAudioEngine {
                 volume_normalization: true,
                 effective_end_ms: 0,
             })),
-            eq_gains: Arc::new(Mutex::new([0.0; 5])),
+            eq_gains: Arc::new([
+                AtomicU32::new(0.0_f32.to_bits()),
+                AtomicU32::new(0.0_f32.to_bits()),
+                AtomicU32::new(0.0_f32.to_bits()),
+                AtomicU32::new(0.0_f32.to_bits()),
+                AtomicU32::new(0.0_f32.to_bits()),
+            ]),
             eq_version: Arc::new(AtomicU64::new(0)),
             spectrum_atomics: Arc::new([
                 AtomicU32::new(0.0_f32.to_bits()),
@@ -885,6 +904,15 @@ impl VelvaAudioEngine {
             || (!stream.url.starts_with("http://") && !stream.url.starts_with("https://"))
         {
             let path = stream.url.strip_prefix("file://").unwrap_or(&stream.url);
+            let meta = tokio::fs::metadata(path)
+                .await
+                .map_err(|e| VelvaAudioError::Fetch(format!("Local file error: {e}")))?;
+            if meta.len() > MAX_AUDIO_STREAM_BYTES as u64 {
+                return Err(VelvaAudioError::Fetch(format!(
+                    "Audio file exceeds maximum size of {} bytes",
+                    MAX_AUDIO_STREAM_BYTES
+                )));
+            }
             return tokio::fs::read(path)
                 .await
                 .map_err(|e| VelvaAudioError::Fetch(format!("Local file error: {e}")));
@@ -934,6 +962,12 @@ impl VelvaAudioEngine {
                     .bytes()
                     .await
                     .map_err(|e| VelvaAudioError::Fetch(e.to_string()))?;
+                if bytes.len() > MAX_AUDIO_STREAM_BYTES {
+                    return Err(VelvaAudioError::Fetch(format!(
+                        "Audio stream exceeds maximum size of {} bytes",
+                        MAX_AUDIO_STREAM_BYTES
+                    )));
+                }
                 return Ok(bytes.to_vec());
             }
 
@@ -955,6 +989,12 @@ impl VelvaAudioEngine {
                 .map_err(|e| VelvaAudioError::Fetch(e.to_string()))?;
             if chunk.is_empty() {
                 break;
+            }
+            if all.len().saturating_add(chunk.len()) > MAX_AUDIO_STREAM_BYTES {
+                return Err(VelvaAudioError::Fetch(format!(
+                    "Audio stream exceeds maximum size of {} bytes",
+                    MAX_AUDIO_STREAM_BYTES
+                )));
             }
             all.extend_from_slice(&chunk);
             start += chunk.len();
@@ -1112,6 +1152,7 @@ impl VelvaAudioEngine {
                 let sink_arc = Arc::clone(&self.sink);
                 let state_arc = Arc::clone(&self.state);
                 let cf_gen_arc = Arc::clone(&self.crossfade_gen);
+                let start_old_vol = old.volume().max(0.0);
                 std::thread::Builder::new()
                     .name("velva-automix-xfade".into())
                     .spawn(move || {
@@ -1119,16 +1160,18 @@ impl VelvaAudioEngine {
                         let step_sleep = Duration::from_millis((xfade_ms / steps as u64).max(15));
                         for i in 1..=steps {
                             std::thread::sleep(step_sleep);
+                            if cf_gen_arc.load(Ordering::SeqCst) != cf_id {
+                                old.stop();
+                                return;
+                            }
                             let t = i as f32 / steps as f32;
                             let (gain_out, gain_in, lpf_hz, _) = mix_curve.evaluate(t);
                             old_lpf.store(lpf_hz.to_bits(), Ordering::Relaxed);
                             let target_vol = state_arc.lock().map(|s| s.volume).unwrap_or(vol);
-                            old.set_volume((target_vol * gain_out).max(0.0));
-                            if cf_gen_arc.load(Ordering::SeqCst) == cf_id {
-                                if let Ok(g) = sink_arc.lock() {
-                                    if let Some(cur) = g.as_ref() {
-                                        cur.set_volume(target_vol * gain_in);
-                                    }
+                            old.set_volume((start_old_vol * gain_out).max(0.0));
+                            if let Ok(g) = sink_arc.lock() {
+                                if let Some(cur) = g.as_ref() {
+                                    cur.set_volume(target_vol * gain_in);
                                 }
                             }
                         }
@@ -1240,13 +1283,19 @@ impl VelvaAudioEngine {
     }
 
     pub fn eq_gains(&self) -> [f32; 5] {
-        self.eq_gains.lock().map(|g| *g).unwrap_or([0.0; 5])
+        [
+            f32::from_bits(self.eq_gains[0].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[1].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[2].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[3].load(Ordering::Relaxed)),
+            f32::from_bits(self.eq_gains[4].load(Ordering::Relaxed)),
+        ]
     }
 
     pub fn set_eq_gains(&self, gains_db: [f32; 5]) {
         let clamped = gains_db.map(|g| g.clamp(-12.0, 12.0));
-        if let Ok(mut g) = self.eq_gains.lock() {
-            *g = clamped;
+        for (slot, val) in self.eq_gains.iter().zip(clamped.iter()) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
         }
         self.eq_version.fetch_add(1, Ordering::Release);
     }
@@ -1256,5 +1305,70 @@ impl VelvaAudioEngine {
             st.status = VelvaPlaybackStatus::Error;
             st.last_error = Some(msg.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod dsp_golden_tests {
+    use super::*;
+    use rodio::buffer::SamplesBuffer;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn dsp_golden_null_test_flat_eq_is_bit_exact() {
+        let input: Vec<i16> = (-512..512).map(|i| (i * 37) as i16).collect();
+        let src = SamplesBuffer::new(2, 44_100, input.clone());
+        let eq_gains = Arc::new([
+            AtomicU32::new(0.0_f32.to_bits()),
+            AtomicU32::new(0.0_f32.to_bits()),
+            AtomicU32::new(0.0_f32.to_bits()),
+            AtomicU32::new(0.0_f32.to_bits()),
+            AtomicU32::new(0.0_f32.to_bits()),
+        ]);
+        let eq_version = Arc::new(AtomicU64::new(0));
+        let spectrum_atomics = Arc::new([
+            AtomicU32::new(0.0_f32.to_bits()),
+            AtomicU32::new(0.0_f32.to_bits()),
+            AtomicU32::new(0.0_f32.to_bits()),
+        ]);
+        let spectrum_enabled = Arc::new(AtomicBool::new(false));
+        let lpf_cutoff_bits = Arc::new(AtomicU32::new(20_000.0_f32.to_bits()));
+
+        let eq_src = VelvaEqSource::new(
+            src,
+            eq_gains,
+            eq_version,
+            spectrum_atomics,
+            spectrum_enabled,
+            lpf_cutoff_bits,
+            1.0,
+        );
+        let output: Vec<i16> = eq_src.collect();
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn dsp_biquad_nan_inf_and_denormal_recovery() {
+        let mut f = BiquadFilter::default();
+        f.set_peaking(44_100.0, 1000.0, 1.0, 6.0);
+
+        let y_nan = f.process(f32::NAN);
+        assert!(y_nan.is_finite());
+        let y_inf = f.process(f32::INFINITY);
+        assert!(y_inf.is_finite());
+
+        for _ in 0..64 {
+            let y = f.process(0.0);
+            assert!(y.is_finite());
+        }
+        assert_eq!(f.z1, 0.0);
+        assert_eq!(f.z2, 0.0);
+
+        // Force denormal state and verify flush to 0.0
+        f.z1 = 1.0e-25;
+        f.z2 = -1.0e-25;
+        let _ = f.process(0.0);
+        assert_eq!(f.z1, 0.0);
+        assert_eq!(f.z2, 0.0);
     }
 }

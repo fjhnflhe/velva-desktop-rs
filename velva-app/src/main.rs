@@ -398,7 +398,7 @@ impl VelvaDesktopApp {
                         playing_seen = false;
                         xfade_triggered_gen = cur_gen;
                         let next_step = {
-                            let mut state = watch_bg_queue.lock().unwrap();
+                            let mut state = watch_bg_queue.lock().unwrap_or_else(|e| e.into_inner());
                             if state.queue.is_empty() {
                                 None
                             } else if state.repeat_mode == VelvaRepeatMode::One {
@@ -409,14 +409,16 @@ impl VelvaDesktopApp {
                                     .map(|t| (state.queue_index, t, state.audio_quality))
                             } else {
                                 let next_idx = if state.is_shuffle && state.queue.len() > 1 {
-                                    let len = state.queue.len();
-                                    let step = 1
-                                        + (std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.subsec_nanos() as usize)
-                                            .unwrap_or(1)
-                                            % (len - 1));
-                                    (state.queue_index + step) % len
+                                    let track_id = state
+                                        .queue
+                                        .get(state.queue_index)
+                                        .map(|t| t.id.as_str())
+                                        .unwrap_or("");
+                                    deterministic_shuffle_next_index(
+                                        state.queue_index,
+                                        state.queue.len(),
+                                        track_id,
+                                    )
                                 } else if state.queue_index + 1 < state.queue.len() {
                                     state.queue_index + 1
                                 } else if state.repeat_mode == VelvaRepeatMode::All {
@@ -609,7 +611,11 @@ impl VelvaDesktopApp {
             lan_start_attempted: false,
             lan_peer_input: String::new(),
             lan_pin_input: String::new(),
-            archive_path_input: "/tmp/velva_backup.velva".to_string(),
+            archive_path_input: VelvaDesktopConfig::config_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("velva_backup.velva")
+                .to_string_lossy()
+                .into_owned(),
             heart_bounces: HashMap::new(),
             status: "Listo".to_string(),
             busy: false,
@@ -666,6 +672,7 @@ impl VelvaDesktopApp {
     }
 
     fn save_home_cache_bg(&self) {
+        static CACHE_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let cache = VelvaHomeCache {
             trending: self.trending.iter().take(24).cloned().collect(),
             recommendations: self.recommendations.as_deref().cloned(),
@@ -673,6 +680,7 @@ impl VelvaDesktopApp {
             saved_at_ms: Utc::now().timestamp_millis(),
         };
         std::thread::spawn(move || {
+            let _guard = CACHE_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             VelvaDesktopConfig::save_home_cache(&cache);
         });
     }
@@ -973,14 +981,12 @@ impl VelvaDesktopApp {
             return;
         }
         let next_idx = if self.is_shuffle && self.queue.len() > 1 {
-            let len = self.queue.len();
-            let step = 1
-                + (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as usize)
-                    .unwrap_or(1)
-                    % (len - 1));
-            (self.queue_index + step) % len
+            let track_id = self
+                .queue
+                .get(self.queue_index)
+                .map(|t| t.id.as_str())
+                .unwrap_or("");
+            deterministic_shuffle_next_index(self.queue_index, self.queue.len(), track_id)
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
         } else if self.repeat_mode == VelvaRepeatMode::All {
@@ -1102,13 +1108,20 @@ impl VelvaDesktopApp {
 
     fn resume_remote_playback(&mut self, state: &VelvaPlaybackState) {
         self.last_remote_transfer_at = Some(Instant::now());
-        let Some(track) = state
+        let Some(mut track) = state
             .track_json
             .as_deref()
             .and_then(|json| serde_json::from_str::<VelvaTrack>(json).ok())
         else {
             return;
         };
+        if track
+            .stream_url
+            .as_deref()
+            .is_some_and(|u| !u.starts_with("https://"))
+        {
+            track.stream_url = None;
+        }
 
         if !state.queue.is_empty() {
             self.queue.clone_from(&state.queue);
@@ -1345,14 +1358,12 @@ impl VelvaDesktopApp {
             return;
         }
         let next_idx = if self.is_shuffle && self.queue.len() > 1 {
-            let len = self.queue.len();
-            let step = 1
-                + (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as usize)
-                    .unwrap_or(1)
-                    % (len - 1));
-            (self.queue_index + step) % len
+            let track_id = self
+                .queue
+                .get(self.queue_index)
+                .map(|t| t.id.as_str())
+                .unwrap_or("");
+            deterministic_shuffle_next_index(self.queue_index, self.queue.len(), track_id)
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
         } else if self.repeat_mode == VelvaRepeatMode::All || user_triggered {
@@ -1548,21 +1559,38 @@ impl VelvaDesktopApp {
     }
 
     fn scan_path_recursively(&mut self, path: &Path, depth: usize) -> usize {
+        let mut seen: std::collections::HashSet<String> =
+            self.local_tracks.iter().map(|t| t.id.clone()).collect();
+        self.scan_path_recursively_with_seen(path, depth, &mut seen)
+    }
+
+    fn scan_path_recursively_with_seen(
+        &mut self,
+        path: &Path,
+        depth: usize,
+        seen: &mut std::collections::HashSet<String>,
+    ) -> usize {
         if depth > 6 {
             return 0;
         }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
         let mut added = 0usize;
-        if path.is_file() {
+        if meta.is_file() {
             if let Some(t) = local_track_from_path(path) {
-                if self.local_tracks.iter().all(|x| x.id != t.id) {
+                if seen.insert(t.id.clone()) {
                     Arc::make_mut(&mut self.local_tracks).push(t);
                     added += 1;
                 }
             }
-        } else if path.is_dir() {
+        } else if meta.is_dir() {
             if let Ok(entries) = std::fs::read_dir(path) {
                 for entry in entries.flatten() {
-                    added += self.scan_path_recursively(&entry.path(), depth + 1);
+                    added += self.scan_path_recursively_with_seen(&entry.path(), depth + 1, seen);
                 }
             }
         }
@@ -4021,19 +4049,24 @@ impl VelvaDesktopApp {
             ui.add_space(8.0);
             let results = Arc::clone(&self.search_results);
             VelvaTheme::list_panel_frame().show(ui, |ui| {
-                for (idx, t) in results.iter().enumerate() {
-                    // from_search = true -> encola Radio inteligente de canciones parecidas!
-                    self.render_track_row(
-                        ui,
-                        t,
-                        Some(idx),
-                        &results,
-                        cur_id,
-                        cur_status,
-                        true,
-                        deferred,
-                    );
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("velva_search_results_scroll")
+                    .show_rows(ui, 69.0, results.len(), |ui, row_range| {
+                        for idx in row_range {
+                            let t = &results[idx];
+                            // from_search = true -> encola Radio inteligente de canciones parecidas!
+                            self.render_track_row(
+                                ui,
+                                t,
+                                Some(idx),
+                                &results,
+                                cur_id,
+                                cur_status,
+                                true,
+                                deferred,
+                            );
+                        }
+                    });
             });
         } else if !self.busy {
             ui.label(
@@ -4191,18 +4224,23 @@ impl VelvaDesktopApp {
                         );
                         ui.add_space(12.0);
                     } else {
-                        for (idx, t) in favs.iter().enumerate() {
-                            self.render_track_row(
-                                ui,
-                                t,
-                                Some(idx),
-                                &favs,
-                                cur_id,
-                                cur_status,
-                                false,
-                                deferred,
-                            );
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("velva_favorites_scroll")
+                            .show_rows(ui, 69.0, favs.len(), |ui, row_range| {
+                                for idx in row_range {
+                                    let t = &favs[idx];
+                                    self.render_track_row(
+                                        ui,
+                                        t,
+                                        Some(idx),
+                                        &favs,
+                                        cur_id,
+                                        cur_status,
+                                        false,
+                                        deferred,
+                                    );
+                                }
+                            });
                     }
                 });
             }
@@ -4568,18 +4606,23 @@ impl VelvaDesktopApp {
                         );
                         ui.add_space(10.0);
                     } else {
-                        for (idx, t) in locals.iter().enumerate() {
-                            self.render_track_row(
-                                ui,
-                                t,
-                                Some(idx),
-                                &locals,
-                                cur_id,
-                                cur_status,
-                                false,
-                                deferred,
-                            );
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("velva_local_tracks_scroll")
+                            .show_rows(ui, 69.0, locals.len(), |ui, row_range| {
+                                for idx in row_range {
+                                    let t = &locals[idx];
+                                    self.render_track_row(
+                                        ui,
+                                        t,
+                                        Some(idx),
+                                        &locals,
+                                        cur_id,
+                                        cur_status,
+                                        false,
+                                        deferred,
+                                    );
+                                }
+                            });
                     }
                 });
             }
@@ -4893,21 +4936,25 @@ impl VelvaDesktopApp {
 
                 ui.add_space(14.0);
                 VelvaTheme::list_panel_frame().show(ui, |ui| {
-                    for (idx, t) in detail.tracks.iter().enumerate() {
-                        self.render_track_row(
-                            ui,
-                            t,
-                            Some(idx),
-                            &detail.tracks,
-                            cur_id,
-                            cur_status,
-                            false,
-                            deferred,
-                        );
-                        if let Some(next) = detail.tracks.get(idx + 1) {
-                            let saved_mix = self.snapshot.track_mixes.iter().find(|mix| {
-                                mix.from_track_id == t.id && mix.to_track_id == next.id
-                            });
+                    egui::ScrollArea::vertical()
+                        .id_salt("velva_playlist_detail_scroll")
+                        .show_rows(ui, 69.0, detail.tracks.len(), |ui, row_range| {
+                            for idx in row_range {
+                                let t = &detail.tracks[idx];
+                                self.render_track_row(
+                                    ui,
+                                    t,
+                                    Some(idx),
+                                    &detail.tracks,
+                                    cur_id,
+                                    cur_status,
+                                    false,
+                                    deferred,
+                                );
+                                if let Some(next) = detail.tracks.get(idx + 1) {
+                                    let saved_mix = self.snapshot.track_mixes.iter().find(|mix| {
+                                        mix.from_track_id == t.id && mix.to_track_id == next.id
+                                    });
                             let label = saved_mix
                                 .map(|mix| {
                                     format!("Mix · {:.0}s · {}", mix.overlap_secs, mix.eq_mode)
@@ -4952,6 +4999,7 @@ impl VelvaDesktopApp {
                         }
                     }
                 });
+                });
             }
         }
     }
@@ -4970,7 +5018,6 @@ impl VelvaDesktopApp {
         let dom_col = self.media.ambient.blended_color(self.power_saver);
         let accent_col = VelvaTheme::vibrant_accent_color(dom_col);
         let time = ui.input(|i| i.time) as f32;
-        if !self.power_saver {}
 
         // 1. Velva Cloud & QR Celular
         VelvaTheme::glass_frame().show(ui, |ui| {
@@ -6439,7 +6486,7 @@ impl VelvaDesktopApp {
         } else {
             extrapolated_pos_ms
         };
-        let device_name = remote.device_name.clone();
+        let device_name = velva_core::sanitize_display_text(&remote.device_name);
         let updated_at = remote.updated_at;
         let track_title = track.title.clone();
 
@@ -7926,6 +7973,21 @@ fn local_track_from_path(path: &Path) -> Option<VelvaTrack> {
         stream_url: Some(full),
         ..Default::default()
     })
+}
+
+fn deterministic_shuffle_next_index(current_idx: usize, len: usize, track_id: &str) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in track_id.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= current_idx as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    let step = 1 + ((hash as usize) % (len - 1));
+    (current_idx + step) % len
 }
 
 fn main() -> eframe::Result<()> {

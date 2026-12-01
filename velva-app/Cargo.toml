@@ -14,3 +14,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 qrcode = { version = "0.14", default-features = false }
 rfd = "0.15"
+
+[lints]
+workspace = true

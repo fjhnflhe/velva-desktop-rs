@@ -32,3 +32,24 @@ pub use sync::{
     VelvaArchive, VelvaLanSyncServer, VelvaPairInfo, VelvaPairSyncResponse, VelvaQrAuthPayload,
     VelvaSyncError, VELVA_ARCHIVE_VERSION,
 };
+
+pub fn sanitize_display_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            let is_ctrl = c.is_control() && c != '\n' && c != '\t';
+            let is_bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            !is_ctrl && !is_bidi
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod display_sanitize_tests {
+    use super::sanitize_display_text;
+
+    #[test]
+    fn strips_bidi_and_control_chars() {
+        let dirty = "Track\u{202E}Name\x1b[31m\tLine\nOk";
+        assert_eq!(sanitize_display_text(dirty), "TrackName[31m\tLine\nOk");
+    }
+}

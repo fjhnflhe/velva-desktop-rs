@@ -1727,20 +1727,22 @@ fn render_queue_panel(
     });
     ui.add_space(10.0);
 
+    if queue.is_empty() {
+        ui.add_space(32.0);
+        ui.label(
+            RichText::new("La cola de reproducción está vacía.")
+                .size(15.0)
+                .color(VelvaTheme::TEXT_MUTED),
+        );
+        return;
+    }
+
     egui::ScrollArea::vertical()
         .id_salt("velva_fs_queue")
-        .show(ui, |ui| {
-            if queue.is_empty() {
-                ui.add_space(32.0);
-                ui.label(
-                    RichText::new("La cola de reproducción está vacía.")
-                        .size(15.0)
-                        .color(VelvaTheme::TEXT_MUTED),
-                );
-                return;
-            }
+        .show_rows(ui, 64.0, queue.len(), |ui, row_range| {
             let full_w = ui.available_width();
-            for (idx, item) in queue.iter().enumerate() {
+            for idx in row_range {
+                let item = &queue[idx];
                 let is_cur =
                     idx == queue_index || current.map(|c| c.id == item.id).unwrap_or(false);
                 let row_id = ui.make_persistent_id(("velva_q_row", &item.id, idx));
