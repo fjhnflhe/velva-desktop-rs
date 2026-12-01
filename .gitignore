@@ -1,8 +1,11 @@
 /target
+target/
 *.velva
 audit/raw/
 .antigravity/
 .env
-.env.*
+.env*
+*secret*
+*token*
 *.key
 *.pem
