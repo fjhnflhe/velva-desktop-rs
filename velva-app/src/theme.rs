@@ -1234,7 +1234,7 @@ fn paint_sky_background(
                     .clamp(0.0, 235.0) as u8;
                 let radius = (1.5 - magnitude * 0.16).clamp(0.6, 1.5);
                 painter.rect_filled(
-                    Rect::from_center_size(pos, Vec2::splat(radius * 2.0)),
+                    Rect::from_center_size(pos, Vec2::splat(radius)),
                     0.0,
                     Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], alpha),
                 );
@@ -1273,11 +1273,7 @@ fn paint_sky_background(
         } else {
             VelvaTheme::white_alpha(alpha)
         };
-        painter.rect_filled(
-            Rect::from_center_size(pos, Vec2::splat(radius * 2.0)),
-            0.0,
-            col,
-        );
+        painter.rect_filled(Rect::from_center_size(pos, Vec2::splat(radius)), 0.0, col);
     }
 
     if !power_saver && phase != SkyPhase::Day {

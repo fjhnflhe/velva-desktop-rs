@@ -222,13 +222,13 @@ struct VelvaDesktopApp {
     last_live_query: String,
     search_loaded_at: Option<Instant>,
     trending: Vec<VelvaTrack>,
-    search_results: Vec<VelvaTrack>,
+    search_results: Arc<Vec<VelvaTrack>>,
     artist_results: Vec<VelvaRelatedArtistItem>,
-    recommendations: Option<VelvaRecommendationBundle>,
+    recommendations: Option<Arc<VelvaRecommendationBundle>>,
 
     library_section: LibrarySection,
     favorite_ids: HashSet<String>,
-    local_tracks: Vec<VelvaTrack>,
+    local_tracks: Arc<Vec<VelvaTrack>>,
     local_import_path: String,
     new_playlist_name: String,
     new_playlist_desc: String,
@@ -283,6 +283,7 @@ struct VelvaDesktopApp {
     last_sync_at: String,
     sync_error: String,
     snapshot: VelvaSnapshot,
+    favorite_tracks_view: Arc<Vec<VelvaTrack>>,
     track_mix_editor: Option<VelvaTrackMix>,
 
     lan_port_input: String,
@@ -335,6 +336,7 @@ impl VelvaDesktopApp {
         let favorite_ids: HashSet<String> =
             snapshot.favorites.iter().map(|t| t.id.clone()).collect();
         let shared_snapshot = Arc::new(AsyncMutex::new(snapshot.clone()));
+        let favorite_tracks_view = Arc::new(snapshot.favorites.clone());
         let saved_session = VelvaDesktopConfig::load_session();
 
         // Carga instantánea en 0ms desde caché en disco si existe
@@ -547,12 +549,12 @@ impl VelvaDesktopApp {
             last_live_query: String::new(),
             search_loaded_at: None,
             trending: home_cache.trending,
-            search_results: Vec::new(),
+            search_results: Arc::new(Vec::new()),
             artist_results: Vec::new(),
-            recommendations: home_cache.recommendations,
+            recommendations: home_cache.recommendations.map(Arc::new),
             library_section: LibrarySection::Favorites,
             favorite_ids,
-            local_tracks: Vec::new(),
+            local_tracks: Arc::new(Vec::new()),
             local_import_path: dirs_music_fallback(),
             new_playlist_name: String::new(),
             new_playlist_desc: String::new(),
@@ -601,6 +603,7 @@ impl VelvaDesktopApp {
             last_sync_at: String::new(),
             sync_error: String::new(),
             snapshot,
+            favorite_tracks_view,
             track_mix_editor: None,
             lan_port_input: "7474".to_string(),
             lan_start_attempted: false,
@@ -665,7 +668,7 @@ impl VelvaDesktopApp {
     fn save_home_cache_bg(&self) {
         let cache = VelvaHomeCache {
             trending: self.trending.iter().take(24).cloned().collect(),
-            recommendations: self.recommendations.clone(),
+            recommendations: self.recommendations.as_deref().cloned(),
             mix_cache: self.mix_cache.clone(),
             saved_at_ms: Utc::now().timestamp_millis(),
         };
@@ -1490,6 +1493,7 @@ impl VelvaDesktopApp {
             self.record_positive_signal(track, true, false);
             self.maybe_auto_refresh_recommendations(true);
         }
+        self.favorite_tracks_view = Arc::new(self.snapshot.favorites.clone());
         self.rebuild_wave_cache();
     }
 
@@ -1551,7 +1555,7 @@ impl VelvaDesktopApp {
         if path.is_file() {
             if let Some(t) = local_track_from_path(path) {
                 if self.local_tracks.iter().all(|x| x.id != t.id) {
-                    self.local_tracks.push(t);
+                    Arc::make_mut(&mut self.local_tracks).push(t);
                     added += 1;
                 }
             }
@@ -1620,6 +1624,9 @@ impl VelvaDesktopApp {
     }
 
     fn sync_shared_snapshot(&mut self) {
+        if self.favorite_tracks_view.as_slice() != self.snapshot.favorites.as_slice() {
+            self.favorite_tracks_view = Arc::new(self.snapshot.favorites.clone());
+        }
         if self.config.track_mixes != self.snapshot.track_mixes {
             self.config
                 .track_mixes
@@ -2372,13 +2379,13 @@ impl VelvaDesktopApp {
                             }
                         }
                     }
-                    self.search_results = tracks;
+                    self.search_results = Arc::new(tracks);
                     self.artist_results = artists;
                     self.search_loaded_at = Some(Instant::now());
                     self.status = format!("{} resultados encontrados", self.search_results.len());
                 }
                 VelvaAppEvent::RecommendationsLoaded(bundle) => {
-                    self.recommendations = Some(bundle);
+                    self.recommendations = Some(Arc::new(bundle));
                     self.rebuild_wave_cache();
                     self.save_home_cache_bg();
                 }
@@ -2589,7 +2596,7 @@ impl VelvaDesktopApp {
                         if self.local_tracks.iter().all(|x| x.id != t.id)
                             && self.trending.iter().all(|x| x.id != t.id)
                         {
-                            self.local_tracks.push(t.clone());
+                            Arc::make_mut(&mut self.local_tracks).push(t.clone());
                         }
                     }
                     let new_pl = VelvaPlaylist {
@@ -3844,7 +3851,7 @@ impl VelvaDesktopApp {
                         if trimmed.is_empty() {
                             self.search_debounce_at = None;
                             self.last_live_query.clear();
-                            self.search_results.clear();
+                            Arc::make_mut(&mut self.search_results).clear();
                             self.artist_results.clear();
                         } else {
                             self.search_debounce_at = Some(Instant::now());
@@ -4012,7 +4019,7 @@ impl VelvaDesktopApp {
                 );
             });
             ui.add_space(8.0);
-            let results = self.search_results.clone();
+            let results = Arc::clone(&self.search_results);
             VelvaTheme::list_panel_frame().show(ui, |ui| {
                 for (idx, t) in results.iter().enumerate() {
                     // from_search = true -> encola Radio inteligente de canciones parecidas!
@@ -4174,7 +4181,7 @@ impl VelvaDesktopApp {
 
         match self.library_section {
             LibrarySection::Favorites => {
-                let favs = self.snapshot.favorites.clone();
+                let favs = Arc::clone(&self.favorite_tracks_view);
                 VelvaTheme::list_panel_frame().show(ui, |ui| {
                     if favs.is_empty() {
                         ui.add_space(12.0);
@@ -4551,7 +4558,7 @@ impl VelvaDesktopApp {
                     });
                 });
                 ui.add_space(12.0);
-                let locals = self.local_tracks.clone();
+                let locals = Arc::clone(&self.local_tracks);
                 VelvaTheme::list_panel_frame().show(ui, |ui| {
                     if locals.is_empty() {
                         ui.add_space(10.0);
@@ -7046,6 +7053,9 @@ impl eframe::App for VelvaDesktopApp {
             let gained_focus = has_focus && !self.was_focused;
             if gained_focus || self.last_poll_playback.elapsed() >= Duration::from_secs(10) {
                 self.poll_playback_state();
+            }
+            if !is_minimized {
+                ctx.request_repaint_after(Duration::from_secs(10));
             }
         }
         self.was_focused = has_focus;

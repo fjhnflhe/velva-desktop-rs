@@ -796,6 +796,10 @@ impl VelvaAudioEngine {
             .unwrap_or(2200)
     }
 
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.spectrum_enabled.store(enabled, Ordering::Relaxed);
+    }
+
     /// Devuelve la energía acústica en tiempo real `(sub_bass_60hz, mid_vocal_910hz, presence_14khz)` en `[0.0..1.0]` con CERO locks.
     #[inline]
     pub fn spectrum_energy(&self) -> (f32, f32, f32) {
@@ -803,9 +807,6 @@ impl VelvaAudioEngine {
             return (0.0, 0.0, 0.0);
         }
 
-        pub fn set_spectrum_enabled(&self, enabled: bool) {
-            self.spectrum_enabled.store(enabled, Ordering::Relaxed);
-        }
         let b = f32::from_bits(self.spectrum_atomics[0].load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let m = f32::from_bits(self.spectrum_atomics[1].load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let h = f32::from_bits(self.spectrum_atomics[2].load(Ordering::Relaxed)).clamp(0.0, 1.0);

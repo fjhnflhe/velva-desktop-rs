@@ -877,11 +877,6 @@ pub fn render_fullscreen_player(
 ) {
     let full_rect = ui.max_rect();
     let dt = ui.input(|i| i.stable_dt);
-    let (bass, _mid, _high) = if power_saver {
-        (0.0, 0.0, 0.0)
-    } else {
-        spectrum
-    };
 
     let target_scale = if status == VelvaPlaybackStatus::Playing {
         1.0
@@ -2180,7 +2175,6 @@ pub fn render_synced_lyrics_canvas(
                 (0.82 * (1.0 - ((cont_delta - 2.0) / 2.2))).clamp(0.58, 0.82)
             };
 
-            let presence = lerp_f32(cine_presence, 1.0, manual_w);
             let trimmed = line.text.trim();
             let is_dots_line = trimmed == "..." || trimmed == "♪";
 
