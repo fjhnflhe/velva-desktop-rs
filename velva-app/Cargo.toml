@@ -1,0 +1,16 @@
+[package]
+name = "velva-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+velva-core = { path = "../velva-core" }
+eframe = "0.31"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+qrcode = { version = "0.14", default-features = false }
+rfd = "0.15"
