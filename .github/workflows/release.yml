@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows release
+        run: cargo build --release --locked
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item target/release/velva-app.exe package/velva-windows-x86_64.exe
+          Copy-Item README.md, LICENSE package/
+          Copy-Item package/velva-windows-x86_64.exe .
+          Compress-Archive -Path package/* -DestinationPath velva-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            velva-windows-x86_64.exe
+            velva-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux release
+        run: cargo build --release --locked
+      - name: Package Linux artifacts
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            release_tag="$GITHUB_REF_NAME"
+          else
+            release_tag="$(git tag --sort=-version:refname | head -n 1)"
+            if [[ -z "$release_tag" ]]; then
+              version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' velva-app/Cargo.toml | head -n 1)"
+              release_tag="v${version}"
+            fi
+          fi
+          deb_version="${release_tag#v}"
+          mkdir -p package/velva-linux-x86_64
+          install -m 755 target/release/velva-app package/velva-linux-x86_64/velva
+          cp velva-app/assets/velva.desktop velva-app/assets/velva.png README.md LICENSE package/velva-linux-x86_64/
+          tar -czf velva-linux-x86_64.tar.gz -C package velva-linux-x86_64
+
+          deb_root="deb-root"
+          mkdir -p "$deb_root/DEBIAN" \
+            "$deb_root/usr/bin" \
+            "$deb_root/usr/share/icons/hicolor/256x256/apps" \
+            "$deb_root/usr/share/applications"
+          install -m 755 target/release/velva-app "$deb_root/usr/bin/velva"
+          install -m 644 velva-app/assets/velva.png "$deb_root/usr/share/icons/hicolor/256x256/apps/velva.png"
+          install -m 644 velva-app/assets/velva.desktop "$deb_root/usr/share/applications/velva.desktop"
+          cat > "$deb_root/DEBIAN/control" <<EOF
+          Package: velva
+          Version: ${deb_version}
+          Section: sound
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Velva Desktop
+          Description: Velva music player for desktop
+          EOF
+          dpkg-deb --build "$deb_root" "velva_${deb_version}_amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            velva-linux-x86_64.tar.gz
+            velva_*_amd64.deb
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Select release tag
+        id: release_tag
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="$(git tag --sort=-version:refname | head -n 1)"
+            if [[ -z "$tag" ]]; then
+              version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' velva-app/Cargo.toml | head -n 1)"
+              tag="v${version}"
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          files: |
+            artifacts/velva-windows-x86_64.exe
+            artifacts/velva-windows-x86_64.zip
+            artifacts/velva-linux-x86_64.tar.gz
+            artifacts/velva_*_amd64.deb
