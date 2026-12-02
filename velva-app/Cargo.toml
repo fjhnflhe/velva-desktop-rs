@@ -2,6 +2,7 @@
 name = "velva-app"
 version = "0.1.0"
 edition = "2021"
+build = "build.rs"
 
 [dependencies]
 velva-core = { path = "../velva-core" }
@@ -14,6 +15,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 qrcode = { version = "0.14", default-features = false }
 rfd = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [lints]
 workspace = true

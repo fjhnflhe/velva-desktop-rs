@@ -1,0 +1,46 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows release
+        run: cargo build --release --locked
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          Copy-Item target/release/velva-app.exe velva-windows-x86_64.exe
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item README.md, LICENSE package/
+          Compress-Archive -Path package/* -DestinationPath velva-windows-x86_64.zip -Force
+      - name: Select release tag
+        id: release_tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = git tag --sort=-version:refname | Select-Object -First 1
+            if (-not $tag) { $tag = "v0.1.0-win" }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          files: |
+            velva-windows-x86_64.exe
+            velva-windows-x86_64.zip
