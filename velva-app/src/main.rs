@@ -8,7 +8,7 @@ mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -136,6 +136,7 @@ pub struct BgQueueState {
     pub is_shuffle: bool,
     pub repeat_mode: VelvaRepeatMode,
     pub audio_quality: VelvaAudioQuality,
+    pub next_shuffle_idx: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -354,6 +355,7 @@ impl VelvaDesktopApp {
             is_shuffle: false,
             repeat_mode: VelvaRepeatMode::Off,
             audio_quality: config.audio_quality,
+            next_shuffle_idx: None,
         }));
 
         let playback_gen = Arc::new(AtomicU64::new(0));
@@ -370,8 +372,16 @@ impl VelvaDesktopApp {
         std::thread::Builder::new()
             .name("velva-track-watcher".into())
             .spawn(move || {
+                struct ResolvingGuard(Arc<AtomicBool>);
+                impl Drop for ResolvingGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+
                 let mut playing_seen = false;
                 let mut xfade_triggered_gen: u64 = 0;
+                let xfade_resolving = Arc::new(AtomicBool::new(false));
                 loop {
                     let wait_status = watch_audio.status();
                     std::thread::sleep(if wait_status == VelvaPlaybackStatus::Playing {
@@ -382,7 +392,9 @@ impl VelvaDesktopApp {
                     let st = watch_audio.status();
                     let cur_gen = watch_gen.load(Ordering::SeqCst);
                     let lead_ms = watch_audio.automix_lead_ms();
-                    let near_end_xfade = if st == VelvaPlaybackStatus::Playing
+                    let is_resolving = xfade_resolving.load(Ordering::SeqCst);
+                    let near_end_xfade = if !is_resolving
+                        && st == VelvaPlaybackStatus::Playing
                         && lead_ms > 0
                         && xfade_triggered_gen != cur_gen
                     {
@@ -393,17 +405,28 @@ impl VelvaDesktopApp {
                         false
                     };
 
-                    if st == VelvaPlaybackStatus::Playing && !near_end_xfade {
+                    if !is_resolving && st == VelvaPlaybackStatus::Playing && !near_end_xfade {
                         playing_seen = true;
-                    } else if near_end_xfade || (playing_seen && st == VelvaPlaybackStatus::Stopped)
+                        if lead_ms > 0 && xfade_triggered_gen == cur_gen {
+                            let dur = watch_audio.current_duration_ms();
+                            let pos = watch_audio.position_ms();
+                            if dur > 10_000
+                                && pos.saturating_add(lead_ms).saturating_add(2000) < dur
+                            {
+                                xfade_triggered_gen = 0;
+                            }
+                        }
+                    } else if !is_resolving
+                        && (near_end_xfade || (playing_seen && st == VelvaPlaybackStatus::Stopped))
                     {
                         playing_seen = false;
-                        xfade_triggered_gen = cur_gen;
                         let next_step = {
                             let mut state = watch_bg_queue.lock().unwrap_or_else(|e| e.into_inner());
                             if state.queue.is_empty() {
+                                state.next_shuffle_idx = None;
                                 None
                             } else if state.repeat_mode == VelvaRepeatMode::One {
+                                state.next_shuffle_idx = None;
                                 state
                                     .queue
                                     .get(state.queue_index)
@@ -411,21 +434,28 @@ impl VelvaDesktopApp {
                                     .map(|t| (state.queue_index, t, state.audio_quality))
                             } else {
                                 let next_idx = if state.is_shuffle && state.queue.len() > 1 {
-                                    let track_id = state
-                                        .queue
-                                        .get(state.queue_index)
-                                        .map(|t| t.id.as_str())
-                                        .unwrap_or("");
-                                    deterministic_shuffle_next_index(
-                                        state.queue_index,
-                                        state.queue.len(),
-                                        track_id,
-                                    )
+                                    let len = state.queue.len();
+                                    let cur_idx = state.queue_index;
+                                    state
+                                        .next_shuffle_idx
+                                        .take()
+                                        .filter(|&i| i < len && i != cur_idx)
+                                        .unwrap_or_else(|| {
+                                            let track_id = state
+                                                .queue
+                                                .get(cur_idx)
+                                                .map(|t| t.id.as_str())
+                                                .unwrap_or("");
+                                            random_shuffle_next_index(cur_idx, len, track_id)
+                                        })
                                 } else if state.queue_index + 1 < state.queue.len() {
+                                    state.next_shuffle_idx = None;
                                     state.queue_index + 1
                                 } else if state.repeat_mode == VelvaRepeatMode::All {
+                                    state.next_shuffle_idx = None;
                                     0
                                 } else {
+                                    state.next_shuffle_idx = None;
                                     usize::MAX
                                 };
                                 if next_idx < state.queue.len() {
@@ -443,6 +473,9 @@ impl VelvaDesktopApp {
 
                         if let Some((next_idx, next_track, quality)) = next_step {
                             let my_gen = watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            xfade_triggered_gen = my_gen;
+                            xfade_resolving.store(true, Ordering::SeqCst);
+                            let resolving_guard = ResolvingGuard(Arc::clone(&xfade_resolving));
                             let gen_ref = Arc::clone(&watch_gen);
                             let cat = watch_catalog.clone();
                             let aud = Arc::clone(&watch_audio);
@@ -452,6 +485,7 @@ impl VelvaDesktopApp {
                             let t_play = next_track.clone();
 
                             watch_rt_handle.spawn(async move {
+                                let _resolving_guard = resolving_guard;
                                 let lyrics_cat = cat.clone();
                                 let lyrics_tx = txx.clone();
                                 let lyrics_track = t_lyrics.clone();
@@ -502,6 +536,7 @@ impl VelvaDesktopApp {
                                 ctxx.request_repaint();
                             });
                         } else {
+                            xfade_triggered_gen = cur_gen;
                             let _ = watch_tx.send(VelvaAppEvent::TrackEnded);
                             watch_ctx.request_repaint();
                         }
@@ -967,6 +1002,7 @@ impl VelvaDesktopApp {
                 if bg.queue.get(bg.queue_index).map(|t| t.id.as_str()) == Some(seed_id.as_str()) {
                     bg.queue.truncate(keep_len);
                     bg.queue.extend(follow_ups.clone());
+                    bg.next_shuffle_idx = None;
                 }
             }
 
@@ -983,12 +1019,25 @@ impl VelvaDesktopApp {
             return;
         }
         let next_idx = if self.is_shuffle && self.queue.len() > 1 {
+            let len = self.queue.len();
+            let cur_idx = self.queue_index;
             let track_id = self
                 .queue
-                .get(self.queue_index)
+                .get(cur_idx)
                 .map(|t| t.id.as_str())
                 .unwrap_or("");
-            deterministic_shuffle_next_index(self.queue_index, self.queue.len(), track_id)
+            let mut bg = self.bg_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if bg.queue_index != cur_idx || bg.queue.len() != len {
+                return;
+            }
+            match bg.next_shuffle_idx.filter(|&i| i < len && i != cur_idx) {
+                Some(idx) => idx,
+                None => {
+                    let idx = random_shuffle_next_index(cur_idx, len, track_id);
+                    bg.next_shuffle_idx = Some(idx);
+                    idx
+                }
+            }
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
         } else if self.repeat_mode == VelvaRepeatMode::All {
@@ -1011,12 +1060,19 @@ impl VelvaDesktopApp {
     }
 
     fn sync_bg_queue(&self) {
+        self.sync_bg_queue_with_shuffle_reset(true);
+    }
+
+    fn sync_bg_queue_with_shuffle_reset(&self, reset_shuffle_next: bool) {
         if let Ok(mut bg) = self.bg_queue.lock() {
             bg.queue = self.queue.clone();
             bg.queue_index = self.queue_index;
             bg.is_shuffle = self.is_shuffle;
             bg.repeat_mode = self.repeat_mode;
             bg.audio_quality = self.audio_quality;
+            if reset_shuffle_next || !self.is_shuffle {
+                bg.next_shuffle_idx = None;
+            }
         }
     }
 
@@ -1354,18 +1410,31 @@ impl VelvaDesktopApp {
             self.flush_track_telemetry(true);
         }
         if !user_triggered && self.repeat_mode == VelvaRepeatMode::One {
+            if let Ok(mut bg) = self.bg_queue.lock() {
+                bg.next_shuffle_idx = None;
+            }
             if let Some(cur) = self.queue.get(self.queue_index).cloned() {
                 self.play_track(cur);
             }
             return;
         }
         let next_idx = if self.is_shuffle && self.queue.len() > 1 {
-            let track_id = self
-                .queue
-                .get(self.queue_index)
-                .map(|t| t.id.as_str())
-                .unwrap_or("");
-            deterministic_shuffle_next_index(self.queue_index, self.queue.len(), track_id)
+            let len = self.queue.len();
+            let cur_idx = self.queue_index;
+            let preselected = self
+                .bg_queue
+                .lock()
+                .ok()
+                .and_then(|mut bg| bg.next_shuffle_idx.take())
+                .filter(|&i| i < len && i != cur_idx);
+            preselected.unwrap_or_else(|| {
+                let track_id = self
+                    .queue
+                    .get(cur_idx)
+                    .map(|t| t.id.as_str())
+                    .unwrap_or("");
+                random_shuffle_next_index(cur_idx, len, track_id)
+            })
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
         } else if self.repeat_mode == VelvaRepeatMode::All || user_triggered {
@@ -2433,6 +2502,7 @@ impl VelvaDesktopApp {
                     {
                         self.queue.truncate(self.queue_index + 1);
                         self.queue.extend(follow_ups);
+                        self.prefetched_next_id.clear();
                     }
                     self.sync_bg_queue();
                 }
@@ -2474,6 +2544,7 @@ impl VelvaDesktopApp {
                     self.queue_index = idx;
                     self.was_playing = true;
                     self.busy = false;
+                    self.prefetched_next_id.clear();
                     self.flush_track_telemetry(true);
                     self.tracked_track = Some(track.clone());
                     self.active_listen_ms = 0;
@@ -2774,6 +2845,7 @@ impl VelvaDesktopApp {
                 }
                 PlayerAction::ToggleShuffle => {
                     self.is_shuffle = !self.is_shuffle;
+                    self.prefetched_next_id.clear();
                     self.sync_bg_queue();
                 }
                 PlayerAction::CycleRepeat => {
@@ -2782,7 +2854,7 @@ impl VelvaDesktopApp {
                         VelvaRepeatMode::All => VelvaRepeatMode::One,
                         VelvaRepeatMode::One => VelvaRepeatMode::Off,
                     };
-                    self.sync_bg_queue();
+                    self.sync_bg_queue_with_shuffle_reset(false);
                 }
                 PlayerAction::ToggleLike(t) => self.toggle_like(&t),
                 PlayerAction::StartRadio(t) => self.start_radio(t),
@@ -2814,6 +2886,7 @@ impl VelvaDesktopApp {
                                 self.play_track(next_t);
                             }
                         }
+                        self.prefetched_next_id.clear();
                         self.sync_bg_queue();
                     }
                 }
@@ -2833,7 +2906,7 @@ impl VelvaDesktopApp {
                 PlayerAction::TransferPlaybackToDevice {
                     target_device_id,
                     target_device_name,
-                    target_peer: _target_peer,
+                    target_peer,
                 } => {
                     let cur_track = self.audio.current_track();
                     let cur_spd = self.audio.speed();
@@ -2892,6 +2965,43 @@ impl VelvaDesktopApp {
                             *local_playback.lock().await = Some(local_state);
                         });
                     }
+
+                    let default_port = self
+                        .lan_server
+                        .as_ref()
+                        .map(|server| server.port)
+                        .unwrap_or(7474);
+                    let resolved_peer = target_peer
+                        .map(|peer| peer.trim().to_string())
+                        .filter(|peer| !peer.is_empty())
+                        .or_else(|| {
+                            self.lan_server.as_ref().and_then(|s| {
+                                s.last_peer_ip.try_lock().ok().and_then(|g| g.clone())
+                            })
+                        })
+                        .and_then(|peer| normalize_lan_peer_addr(&peer, default_port));
+                    let resolved_pin = if !self.lan_pin_input.trim().is_empty() {
+                        Some(self.lan_pin_input.trim().to_string())
+                    } else {
+                        self.lan_server.as_ref().map(|s| s.pin.clone())
+                    };
+                    if let (Some(peer_host_port), Some(pin)) = (resolved_peer, resolved_pin) {
+                        let peer_state = state.clone();
+                        self.rt.spawn(async move {
+                            if let Err(err) = velva_core::VelvaLanSyncServer::push_playback_to_peer(
+                                &peer_host_port,
+                                &pin,
+                                &peer_state,
+                            )
+                            .await
+                            {
+                                eprintln!(
+                                    "[velva-lan] push_playback_to_peer({peer_host_port}) failed: {err}"
+                                );
+                            }
+                        });
+                    }
+
                     if let Some(session) = self.session.clone() {
                         let client = self.supabase.clone();
                         self.rt.spawn(async move {
@@ -7942,6 +8052,106 @@ impl eframe::App for VelvaDesktopApp {
         self.render_remote_handoff_banner(ctx);
         self.apply_deferred(deferred);
         self.apply_player_actions(player_actions);
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            handle_borderless_resize_grips(ctx);
+        }
+    }
+}
+
+fn handle_borderless_resize_grips(ctx: &egui::Context) {
+    let (hover_pos, primary_pressed) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+    let Some(pos) = hover_pos else {
+        return;
+    };
+    let screen = ctx.screen_rect();
+    if !screen.contains(pos) {
+        return;
+    }
+
+    let edge = 5.0_f32;
+    let corner = 10.0_f32;
+    let near_left_edge = pos.x <= screen.left() + edge;
+    let near_right_edge = pos.x >= screen.right() - edge;
+    let near_top_edge = pos.y <= screen.top() + edge;
+    let near_bottom_edge = pos.y >= screen.bottom() - edge;
+
+    let near_left_corner = pos.x <= screen.left() + corner;
+    let near_right_corner = pos.x >= screen.right() - corner;
+    let near_top_corner = pos.y <= screen.top() + corner;
+    let near_bottom_corner = pos.y >= screen.bottom() - corner;
+
+    let grip = if near_left_corner && near_top_corner {
+        Some((
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNorthWest,
+        ))
+    } else if near_right_corner && near_top_corner {
+        Some((
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNorthEast,
+        ))
+    } else if near_left_corner && near_bottom_corner {
+        Some((
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeSouthWest,
+        ))
+    } else if near_right_corner && near_bottom_corner {
+        Some((
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeSouthEast,
+        ))
+    } else if near_left_edge {
+        Some((
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        ))
+    } else if near_right_edge {
+        Some((
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        ))
+    } else if near_top_edge {
+        Some((
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        ))
+    } else if near_bottom_edge {
+        Some((
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        ))
+    } else {
+        None
+    };
+
+    if let Some((dir, cursor)) = grip {
+        ctx.set_cursor_icon(cursor);
+        if primary_pressed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+fn normalize_lan_peer_addr(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("http://").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("{trimmed}:{default_port}"))
+        }
+    } else if let Some((_, port_part)) = trimmed.rsplit_once(':') {
+        if trimmed.matches(':').count() == 1 && !port_part.is_empty() {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("[{trimmed}]:{default_port}"))
+        }
+    } else {
+        Some(format!("{trimmed}:{default_port}"))
     }
 }
 
@@ -7977,17 +8187,27 @@ fn local_track_from_path(path: &Path) -> Option<VelvaTrack> {
     })
 }
 
-fn deterministic_shuffle_next_index(current_idx: usize, len: usize, track_id: &str) -> usize {
+fn random_shuffle_next_index(current_idx: usize, len: usize, track_id: &str) -> usize {
     if len <= 1 {
         return 0;
     }
-    let mut hash: u64 = 0xcbf29ce484222325;
+    static SHUFFLE_NONCE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517c_c1b7_2722_0a95);
+    let nonce = SHUFFLE_NONCE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ nanos ^ nonce;
     for &b in track_id.as_bytes() {
         hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
     hash ^= current_idx as u64;
-    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
     let step = 1 + ((hash as usize) % (len - 1));
     (current_idx + step) % len
 }

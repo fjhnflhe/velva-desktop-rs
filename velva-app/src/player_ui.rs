@@ -1980,7 +1980,7 @@ pub fn render_synced_lyrics_canvas(
     let viewport_h = scroll_rect.height();
     let right_w = scroll_rect.width();
     let is_minimized = ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
-    let (bass, _mid, _high) = if power_saver {
+    let (bass, vocal_energy, _high) = if power_saver {
         (0.0, 0.0, 0.0)
     } else {
         spectrum
@@ -2116,7 +2116,6 @@ pub fn render_synced_lyrics_canvas(
     }
 
     let viewport_vec = Vec2::new(right_w, viewport_h);
-    let viewport_changed = (player_state.last_lyrics_viewport - viewport_vec).length_sq() > 1.0;
 
     let out = scroll_area.show(ui, |ui| {
         let content_top = ui.cursor().min.y;
@@ -2152,6 +2151,7 @@ pub fn render_synced_lyrics_canvas(
         }
 
         let scale = (right_w / 540.0).clamp(0.78, 1.08);
+        let base_font_size = (29.0 * scale).round();
         let manual_w = player_state.manual_scroll_blend.clamp(0.0, 1.0);
 
         for (idx, line) in parsed.synced_lines.iter().enumerate() {
@@ -2180,13 +2180,7 @@ pub fn render_synced_lyrics_canvas(
             let trimmed = line.text.trim();
             let is_dots_line = trimmed == "..." || trimmed == "♪";
 
-            let far_size = if cont_delta > 1.2 {
-                24.0 * scale
-            } else {
-                25.5 * scale
-            };
-            let target_font_size = lerp_f32(far_size, 32.5 * scale, focus);
-            let estimated_lines = ((trimmed.chars().count() as f32 * target_font_size * 0.53)
+            let estimated_lines = ((trimmed.chars().count() as f32 * base_font_size * 0.53)
                 / max_wrap_w)
                 .ceil()
                 .max(1.0);
@@ -2200,7 +2194,7 @@ pub fn render_synced_lyrics_canvas(
             } else if is_dots_line {
                 36.0
             } else {
-                (estimated_lines * target_font_size * 1.25).max(28.0)
+                (estimated_lines * base_font_size * 1.25).max(28.0)
             };
             let estimated_rect =
                 Rect::from_min_size(ui.cursor().min, Vec2::new(right_w, estimated_h));
@@ -2248,7 +2242,7 @@ pub fn render_synced_lyrics_canvas(
             let mut job = LayoutJob::default();
             job.halign = Align::Center;
             job.wrap.max_width = max_wrap_w;
-            let font_id = VelvaTheme::bold_font_id(target_font_size);
+            let font_id = VelvaTheme::bold_font_id(base_font_size);
 
             if is_active && focus > 0.20 {
                 if let Some(words) = line.words.as_ref().filter(|w| !w.is_empty()) {
@@ -2258,7 +2252,10 @@ pub fn render_synced_lyrics_canvas(
                         let word_fill = if w_idx_i < frame.active_word_index {
                             1.0_f32
                         } else if w_idx_i == frame.active_word_index {
-                            (frame.word_progress as f32).clamp(0.0, 1.0)
+                            let u = (frame.word_progress as f32).clamp(0.0, 1.0);
+                            (3.0 * u * u - 2.0 * u * u * u
+                                + 0.10 * (std::f32::consts::PI * u).sin() * (vocal_energy - 0.35))
+                                .clamp(0.0, 1.0)
                         } else {
                             0.0_f32
                         };
@@ -2446,16 +2443,21 @@ pub fn render_synced_lyrics_canvas(
                 actions.push(PlayerAction::SeekMs(line.time_ms));
             }
 
-            if is_active
-                && (frame.active_line_index != player_state.last_auto_line
-                    || viewport_changed
-                    || player_state.target_lyrics_scroll_y <= 0.0)
-            {
+            if is_active {
                 let line_center_offset = line_rect.center().y - content_top;
-                let desired_scroll = if pos_ms < 2500 || frame.active_line_index <= 0 {
+                let has_next_line = idx + 1 < parsed.synced_lines.len();
+                let anticipatory_offset = if has_next_line && frame.line_progress > 0.78 {
+                    let t = (((frame.line_progress as f32) - 0.78) / (1.0 - 0.78)).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    let psi = smooth.powi(2);
+                    psi * (line_h + 24.0)
+                } else {
+                    0.0
+                };
+                let desired_scroll = if pos_ms < 2500 && frame.active_line_index <= 0 {
                     0.0
                 } else {
-                    (line_center_offset - viewport_h * 0.50).max(0.0)
+                    (line_center_offset - viewport_h * 0.50 + anticipatory_offset).max(0.0)
                 };
                 if player_state.last_auto_line < 0 {
                     player_state.lyrics_scroll_spring.snap(desired_scroll);
@@ -2463,6 +2465,9 @@ pub fn render_synced_lyrics_canvas(
                 player_state.target_lyrics_scroll_y = desired_scroll;
                 player_state.last_auto_line = frame.active_line_index;
                 player_state.last_lyrics_viewport = viewport_vec;
+                if anticipatory_offset > 0.0 && !power_saver && !is_minimized {
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
             }
 
             ui.add_space(24.0);

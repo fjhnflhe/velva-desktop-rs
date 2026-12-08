@@ -292,7 +292,7 @@ impl VelvaMediaCache {
         None
     }
 
-    /// Portada HD (420x420) + blur Kawarp 96x96 únicamente para la pista activa / Hero / Fullscreen.
+    /// Portada HD (420x420) + blur esmerilado 360x360 únicamente para la pista activa / Hero / Fullscreen.
     pub fn get_full(&mut self, rt: &tokio::runtime::Runtime, url: &str) -> Option<&CachedCover> {
         let clean = url.trim();
         if clean.is_empty() {
@@ -620,12 +620,12 @@ async fn fetch_and_decode_full(
         let (mw, mh) = main_rgba.dimensions();
         let cover_img = ColorImage::from_rgba_unmultiplied([mw as usize, mh as usize], &main_rgba);
 
-        // Fondo esmerilado vivo de carátula con oscurecimiento adaptativo para portadas blancas/pastel (luma máx ~0.55)
+        // Fondo esmerilado 360x360 preservando siluetas completas de carátula
         let mut frosted = img
-            .resize_to_fill(160, 160, FilterType::Triangle)
+            .resize_to_fill(360, 360, FilterType::CatmullRom)
             .to_rgba8();
         let (dominant_color, secondary_color) = extract_palette_colors(&frosted);
-        saturate_in_place(&mut frosted, 1.28);
+        saturate_in_place(&mut frosted, 1.16);
         let mut total_luma = 0.0_f64;
         let px_count = (frosted.width() * frosted.height()).max(1) as f64;
         for px in frosted.pixels() {
@@ -633,18 +633,15 @@ async fn fetch_and_decode_full(
             total_luma += l;
         }
         let avg_luma = (total_luma / px_count) as f32;
-        let adaptive_dim = if avg_luma > 0.65 {
-            (0.90 - ((avg_luma - 0.65) / 0.35) * 0.18).clamp(0.72, 0.90)
-        } else {
-            0.92_f32
-        };
-        for px in frosted.pixels_mut() {
-            px[0] = (px[0] as f32 * adaptive_dim).clamp(0.0, 255.0) as u8;
-            px[1] = (px[1] as f32 * adaptive_dim).clamp(0.0, 255.0) as u8;
-            px[2] = (px[2] as f32 * adaptive_dim).clamp(0.0, 255.0) as u8;
+        if avg_luma > 0.82 {
+            for px in frosted.pixels_mut() {
+                px[0] = (px[0] as f32 * 0.90).clamp(0.0, 255.0) as u8;
+                px[1] = (px[1] as f32 * 0.90).clamp(0.0, 255.0) as u8;
+                px[2] = (px[2] as f32 * 0.90).clamp(0.0, 255.0) as u8;
+            }
         }
-        let blurred = fast_frosted_blur(&frosted, 12);
-        let blur_img = ColorImage::from_rgba_unmultiplied([160, 160], &blurred);
+        let blurred = fast_frosted_blur(&frosted, 6);
+        let blur_img = ColorImage::from_rgba_unmultiplied([360, 360], &blurred);
 
         Some((cover_img, blur_img, dominant_color, secondary_color))
     })
@@ -653,104 +650,236 @@ async fn fetch_and_decode_full(
     .flatten()
 }
 
-fn extract_palette_colors(img: &RgbaImage) -> (Color32, Color32) {
-    // 36 cubetas de tono (Hue 10° cada una) estilo Vibrant.js / ColorThief
-    let mut bins = [[0.0f64; 4]; 36];
+#[inline]
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
 
-    for px in img.pixels() {
-        let r = px[0] as f64 / 255.0;
-        let g = px[1] as f64 / 255.0;
-        let b = px[2] as f64 / 255.0;
+#[inline]
+fn linear_to_srgb(c: f64) -> f64 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
 
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-        let delta = max_c - min_c;
-        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+#[inline]
+fn oklab_to_linear_rgb(l_ok: f64, a_ok: f64, b_ok: f64) -> (f64, f64, f64) {
+    let l_ = l_ok + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
+    let m_ = l_ok - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
+    let s_ = l_ok - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
 
-        // Ignorar colores muy oscuros, blancos puros o grises neutros
-        if max_c < 0.16 || luma < 0.12 || (luma > 0.88 && delta < 0.22) || delta < 0.14 {
-            continue;
-        }
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
 
-        let sat = delta / max_c.max(0.001);
-        if sat < 0.18 {
-            continue;
-        }
+    let r_lin = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g_lin = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b_lin = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    (r_lin, g_lin, b_lin)
+}
 
-        // Calcular Hue [0..360)
-        let mut hue = if (max_c - r).abs() < 1e-5 {
-            60.0 * (((g - b) / delta).rem_euclid(6.0))
-        } else if (max_c - g).abs() < 1e-5 {
-            60.0 * (((b - r) / delta) + 2.0)
-        } else {
-            60.0 * (((r - g) / delta) + 4.0)
-        };
-        if hue < 0.0 {
-            hue += 360.0;
-        }
-        let bin_idx = ((hue / 10.0).floor() as usize).min(35);
-
-        // Priorizar fuertemente alta saturación y luminancia media-viva
-        let luma_curve = (1.0 - (luma - 0.56).abs() * 1.45).clamp(0.15, 1.0);
-        let weight = (sat * sat * sat) * luma_curve * (0.4 + 0.6 * max_c);
-
-        bins[bin_idx][0] += (px[0] as f64) * weight;
-        bins[bin_idx][1] += (px[1] as f64) * weight;
-        bins[bin_idx][2] += (px[2] as f64) * weight;
-        bins[bin_idx][3] += weight;
+fn oklab_to_srgb_gamut(l_ok: f64, a_ok: f64, b_ok: f64) -> Color32 {
+    let c = (a_ok * a_ok + b_ok * b_ok).sqrt();
+    if c <= 1e-6 {
+        let l_t = l_ok.clamp(0.42, 0.86);
+        let (rl, gl, bl) = oklab_to_linear_rgb(l_t, 0.0, 0.0);
+        return Color32::from_rgb(
+            (linear_to_srgb(rl) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (linear_to_srgb(gl) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (linear_to_srgb(bl) * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
     }
 
-    // Buscar la cubeta más vibrante (dominante) y la segunda cubeta distinta (secundaria)
+    let h = b_ok.atan2(a_ok);
+    let ch = h.cos();
+    let sh = h.sin();
+    let l_t = l_ok.clamp(0.56, 0.85);
+    let c_t = (c * 1.12).min(0.32);
+
+    let in_gamut = |rl: f64, gl: f64, bl: f64| -> bool {
+        (-1e-4..=1.0001).contains(&rl)
+            && (-1e-4..=1.0001).contains(&gl)
+            && (-1e-4..=1.0001).contains(&bl)
+    };
+
+    let (rl, gl, bl) = oklab_to_linear_rgb(l_t, c_t * ch, c_t * sh);
+    let (rl, gl, bl) = if in_gamut(rl, gl, bl) {
+        (rl, gl, bl)
+    } else {
+        // Búsqueda binaria preservando tono y luminosidad OKLCH dentro del gamut sRGB
+        let mut lo = 0.0_f64;
+        let mut hi = c_t;
+        for _ in 0..16 {
+            let mid = 0.5 * (lo + hi);
+            let (r, g, b) = oklab_to_linear_rgb(l_t, mid * ch, mid * sh);
+            if in_gamut(r, g, b) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        oklab_to_linear_rgb(l_t, lo * ch, lo * sh)
+    };
+
+    Color32::from_rgb(
+        (linear_to_srgb(rl) * 255.0).round().clamp(0.0, 255.0) as u8,
+        (linear_to_srgb(gl) * 255.0).round().clamp(0.0, 255.0) as u8,
+        (linear_to_srgb(bl) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn gather_hue_cluster(
+    bins: &[[f64; 4]; 36],
+    center: usize,
+    exclude_near: Option<usize>,
+) -> [f64; 4] {
+    let mut acc = [0.0_f64; 4];
+    for offset in [-1isize, 0, 1] {
+        let idx = (center as isize + offset).rem_euclid(36) as usize;
+        if let Some(ex) = exclude_near {
+            let dist = (idx as isize - ex as isize).unsigned_abs();
+            if dist.min(36 - dist) <= 1 {
+                continue;
+            }
+        }
+        acc[0] += bins[idx][0];
+        acc[1] += bins[idx][1];
+        acc[2] += bins[idx][2];
+        acc[3] += bins[idx][3];
+    }
+    acc
+}
+
+fn extract_palette_colors(img: &RgbaImage) -> (Color32, Color32) {
+    let w_f = img.width().max(1) as f64;
+    let h_f = img.height().max(1) as f64;
+    // 36 cubetas de tono en OKLCH (10° cada una): [L*w, a*w, b*w, w]
+    let mut bins = [[0.0_f64; 4]; 36];
+    let mut neutral_l_sum = 0.0_f64;
+    let mut neutral_w_sum = 0.0_f64;
+
+    for (x, y, px) in img.enumerate_pixels() {
+        if px[3] < 16 {
+            continue;
+        }
+        let r_lin = srgb_to_linear(px[0] as f64 / 255.0);
+        let g_lin = srgb_to_linear(px[1] as f64 / 255.0);
+        let b_lin = srgb_to_linear(px[2] as f64 / 255.0);
+
+        let l = 0.412221 * r_lin + 0.536332 * g_lin + 0.051445 * b_lin;
+        let m = 0.211903 * r_lin + 0.680699 * g_lin + 0.107396 * b_lin;
+        let s = 0.088302 * r_lin + 0.281718 * g_lin + 0.629978 * b_lin;
+
+        let l_ = l.cbrt();
+        let m_ = m.cbrt();
+        let s_ = s.cbrt();
+
+        let l_ok = 0.210454 * l_ + 0.793617 * m_ - 0.004072 * s_;
+        let a_ok = 1.977998 * l_ - 2.428592 * m_ + 0.450593 * s_;
+        let b_ok = 0.025904 * l_ + 0.782771 * m_ - 0.808675 * s_;
+
+        let dx = (x as f64 / w_f) - 0.5;
+        let dy = (y as f64 / h_f) - 0.5;
+        let g_spatial = (-2.2 * (dx * dx + dy * dy)).exp();
+
+        let nw = 1.0 + 0.35 * g_spatial;
+        neutral_l_sum += l_ok * nw;
+        neutral_w_sum += nw;
+
+        let c_ok = (a_ok * a_ok + b_ok * b_ok).sqrt();
+        if !(0.18..=0.92).contains(&l_ok) || c_ok < 0.038 {
+            continue;
+        }
+
+        let h_rad = b_ok.atan2(a_ok);
+        let hue_norm = h_rad.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+        let bin_idx = ((hue_norm * 36.0).floor() as usize).min(35);
+
+        let l_gauss = (-((l_ok - 0.62).powi(2)) / (2.0 * 0.22 * 0.22)).exp();
+        let w = c_ok.powi(2) * l_gauss * (1.0 + 0.35 * g_spatial);
+
+        bins[bin_idx][0] += l_ok * w;
+        bins[bin_idx][1] += a_ok * w;
+        bins[bin_idx][2] += b_ok * w;
+        bins[bin_idx][3] += w;
+    }
+
     let mut best_idx = 0usize;
-    let mut best_w = 0.0f64;
-    for (i, b) in bins.iter().enumerate() {
-        if b[3] > best_w {
-            best_w = b[3];
+    let mut best_score = 0.0_f64;
+    for i in 0..36 {
+        if bins[i][3] <= 0.0 {
+            continue;
+        }
+        let prev = (i + 35) % 36;
+        let next = (i + 1) % 36;
+        let score = bins[prev][3] * 0.5 + bins[i][3] + bins[next][3] * 0.5;
+        if score > best_score {
+            best_score = score;
             best_idx = i;
         }
     }
 
+    // Fallback neutral/escala de grises si ningún píxel supera el umbral de croma
+    if best_score <= 1e-6 {
+        let l_neut = if neutral_w_sum > 1e-6 {
+            (neutral_l_sum / neutral_w_sum).clamp(0.58, 0.85)
+        } else {
+            0.68
+        };
+        let l_sec = (l_neut - 0.14).clamp(0.42, 0.72);
+        return (
+            oklab_to_srgb_gamut(l_neut, 0.0, 0.0),
+            oklab_to_srgb_gamut(l_sec, 0.0, 0.0),
+        );
+    }
+
+    let primary_acc = gather_hue_cluster(&bins, best_idx, None);
+    let l_prim = primary_acc[0] / primary_acc[3];
+    let a_prim = primary_acc[1] / primary_acc[3];
+    let b_prim = primary_acc[2] / primary_acc[3];
+    let primary = oklab_to_srgb_gamut(l_prim, a_prim, b_prim);
+
     let mut sec_idx = best_idx;
-    let mut sec_w = 0.0f64;
-    for (i, b) in bins.iter().enumerate() {
+    let mut sec_score = 0.0_f64;
+    for i in 0..36 {
         let dist = (i as isize - best_idx as isize).unsigned_abs();
         let circ_dist = dist.min(36 - dist);
-        if circ_dist >= 3 && b[3] > sec_w {
-            sec_w = b[3];
+        if circ_dist < 3 || bins[i][3] <= 0.0 {
+            continue;
+        }
+        let prev = (i + 35) % 36;
+        let next = (i + 1) % 36;
+        let score = bins[prev][3] * 0.5 + bins[i][3] + bins[next][3] * 0.5;
+        if score > sec_score {
+            sec_score = score;
             sec_idx = i;
         }
     }
 
-    let primary = finalize_palette_color(bins[best_idx], Color32::from_rgb(78, 145, 245));
-    let secondary = if sec_w > 0.0 {
-        finalize_palette_color(bins[sec_idx], primary)
+    let sec_acc = if sec_idx != best_idx {
+        gather_hue_cluster(&bins, sec_idx, Some(best_idx))
     } else {
-        primary
+        [0.0; 4]
     };
+
+    let secondary = if sec_acc[3] > primary_acc[3] * 0.015 {
+        oklab_to_srgb_gamut(
+            sec_acc[0] / sec_acc[3],
+            sec_acc[1] / sec_acc[3],
+            sec_acc[2] / sec_acc[3],
+        )
+    } else {
+        oklab_to_srgb_gamut((l_prim - 0.10).clamp(0.46, 0.78), a_prim, b_prim)
+    };
+
     (primary, secondary)
-}
-
-fn finalize_palette_color(acc: [f64; 4], fallback: Color32) -> Color32 {
-    if acc[3] <= 1e-5 {
-        return fallback;
-    }
-    let mut r = (acc[0] / acc[3]) as f32;
-    let mut g = (acc[1] / acc[3]) as f32;
-    let mut b = (acc[2] / acc[3]) as f32;
-
-    // Garantizar saturación y brillo vivos estilo Vibrant swatch
-    let gray = 0.299 * r + 0.587 * g + 0.114 * b;
-    r = gray + (r - gray) * 1.32;
-    g = gray + (g - gray) * 1.32;
-    b = gray + (b - gray) * 1.32;
-
-    let peak = r.max(g).max(b).max(1.0);
-    let scale = (peak.clamp(195.0, 242.0)) / peak;
-    Color32::from_rgb(
-        (r * scale).clamp(32.0, 250.0) as u8,
-        (g * scale).clamp(32.0, 250.0) as u8,
-        (b * scale).clamp(32.0, 250.0) as u8,
-    )
 }
 
 fn saturate_in_place(img: &mut RgbaImage, factor: f32) {
@@ -765,81 +894,82 @@ fn saturate_in_place(img: &mut RgbaImage, factor: f32) {
     }
 }
 
-/// Box blur de 3 pasadas en O(W * H) real con ventana deslizante (aproximación Gaussiana rápida).
+#[inline]
+fn interleaved_gradient_noise(x: usize, y: usize) -> f32 {
+    let inner = 0.06711056_f32 * (x as f32) + 0.00583715_f32 * (y as f32);
+    let inner_fract = inner - inner.floor();
+    let outer = 52.9829189_f32 * inner_fract;
+    outer - outer.floor()
+}
+
+/// Box blur de 2 pasadas en O(W * H) real en coma flotante con dithering IGN azul en la salida final.
 fn fast_frosted_blur(src: &RgbaImage, radius: usize) -> Vec<u8> {
     let w = src.width() as usize;
     let h = src.height() as usize;
-    let mut buf_a = src.as_raw().clone();
+    let raw = src.as_raw();
     if w == 0 || h == 0 || radius == 0 {
-        return buf_a;
+        return raw.clone();
     }
-    let mut buf_b = vec![0u8; buf_a.len()];
-    for _ in 0..3 {
-        sliding_box_blur_h(&buf_a, &mut buf_b, w, h, radius);
-        sliding_box_blur_v(&buf_b, &mut buf_a, w, h, radius);
+    let mut buf_a: Vec<f32> = raw.iter().map(|&b| b as f32).collect();
+    let mut buf_b = vec![0.0_f32; buf_a.len()];
+    for _ in 0..2 {
+        sliding_box_blur_1d_f32(&buf_a, &mut buf_b, h, w, w * 4, 4, radius);
+        sliding_box_blur_1d_f32(&buf_b, &mut buf_a, w, h, 4, w * 4, radius);
     }
-    buf_a
-}
 
-fn sliding_box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let diam = (2 * r + 1) as u32;
-    let r_i = r as isize;
-    let max_x = w as isize - 1;
+    let mut out = vec![0u8; raw.len()];
     for y in 0..h {
         let row = y * w * 4;
-        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-        for k in -r_i..=r_i {
-            let sx = k.clamp(0, max_x) as usize;
-            let idx = row + sx * 4;
-            sr += src[idx] as u32;
-            sg += src[idx + 1] as u32;
-            sb += src[idx + 2] as u32;
-        }
         for x in 0..w {
-            let out = row + x * 4;
-            dst[out] = (sr / diam) as u8;
-            dst[out + 1] = (sg / diam) as u8;
-            dst[out + 2] = (sb / diam) as u8;
-            dst[out + 3] = 255;
-
-            let rem_x = (x as isize - r_i).clamp(0, max_x) as usize;
-            let add_x = (x as isize + r_i + 1).clamp(0, max_x) as usize;
-            let rem_i = row + rem_x * 4;
-            let add_i = row + add_x * 4;
-            sr = sr + src[add_i] as u32 - src[rem_i] as u32;
-            sg = sg + src[add_i + 1] as u32 - src[rem_i + 1] as u32;
-            sb = sb + src[add_i + 2] as u32 - src[rem_i + 2] as u32;
+            let idx = row + x * 4;
+            let dither = interleaved_gradient_noise(x, y) - 0.5_f32;
+            out[idx] = (buf_a[idx] + dither).round().clamp(0.0, 255.0) as u8;
+            out[idx + 1] = (buf_a[idx + 1] + dither).round().clamp(0.0, 255.0) as u8;
+            out[idx + 2] = (buf_a[idx + 2] + dither).round().clamp(0.0, 255.0) as u8;
+            out[idx + 3] = buf_a[idx + 3].round().clamp(0.0, 255.0) as u8;
         }
     }
+    out
 }
 
-fn sliding_box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let diam = (2 * r + 1) as u32;
+fn sliding_box_blur_1d_f32(
+    src: &[f32],
+    dst: &mut [f32],
+    outer_len: usize,
+    inner_len: usize,
+    outer_stride: usize,
+    inner_stride: usize,
+    r: usize,
+) {
+    let inv_diam = 1.0_f64 / (2 * r + 1) as f64;
     let r_i = r as isize;
-    let max_y = h as isize - 1;
-    for x in 0..w {
-        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+    let max_i = inner_len as isize - 1;
+    for outer in 0..outer_len {
+        let base = outer * outer_stride;
+        let (mut sr, mut sg, mut sb, mut sa) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
         for k in -r_i..=r_i {
-            let sy = k.clamp(0, max_y) as usize;
-            let idx = (sy * w + x) * 4;
-            sr += src[idx] as u32;
-            sg += src[idx + 1] as u32;
-            sb += src[idx + 2] as u32;
+            let si = k.clamp(0, max_i) as usize;
+            let idx = base + si * inner_stride;
+            sr += src[idx] as f64;
+            sg += src[idx + 1] as f64;
+            sb += src[idx + 2] as f64;
+            sa += src[idx + 3] as f64;
         }
-        for y in 0..h {
-            let out = (y * w + x) * 4;
-            dst[out] = (sr / diam) as u8;
-            dst[out + 1] = (sg / diam) as u8;
-            dst[out + 2] = (sb / diam) as u8;
-            dst[out + 3] = 255;
+        for inner in 0..inner_len {
+            let out = base + inner * inner_stride;
+            dst[out] = (sr * inv_diam) as f32;
+            dst[out + 1] = (sg * inv_diam) as f32;
+            dst[out + 2] = (sb * inv_diam) as f32;
+            dst[out + 3] = (sa * inv_diam) as f32;
 
-            let rem_y = (y as isize - r_i).clamp(0, max_y) as usize;
-            let add_y = (y as isize + r_i + 1).clamp(0, max_y) as usize;
-            let rem_i = (rem_y * w + x) * 4;
-            let add_i = (add_y * w + x) * 4;
-            sr = sr + src[add_i] as u32 - src[rem_i] as u32;
-            sg = sg + src[add_i + 1] as u32 - src[rem_i + 1] as u32;
-            sb = sb + src[add_i + 2] as u32 - src[rem_i + 2] as u32;
+            let rem_pos = (inner as isize - r_i).clamp(0, max_i) as usize;
+            let add_pos = (inner as isize + r_i + 1).clamp(0, max_i) as usize;
+            let rem_i = base + rem_pos * inner_stride;
+            let add_i = base + add_pos * inner_stride;
+            sr += src[add_i] as f64 - src[rem_i] as f64;
+            sg += src[add_i + 1] as f64 - src[rem_i + 1] as f64;
+            sb += src[add_i + 2] as f64 - src[rem_i + 2] as f64;
+            sa += src[add_i + 3] as f64 - src[rem_i + 3] as f64;
         }
     }
 }

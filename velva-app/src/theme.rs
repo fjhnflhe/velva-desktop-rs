@@ -44,20 +44,50 @@ impl Spring1D {
         self.velocity = 0.0;
     }
 
-    /// Avanza el resorte un paso `dt`. Devuelve `true` si sigue en movimiento.
+    /// Avanza el resorte un paso `dt` mediante solución analítica exacta O(1). Devuelve `true` si sigue en movimiento.
     pub fn step(&mut self, target: f32, dt: f32, instant: bool) -> bool {
-        if instant {
+        if instant || !self.stiffness.is_finite() || self.stiffness <= 0.0 {
             self.snap(target);
             return false;
         }
-        let clamped_dt = dt.clamp(0.001, 0.05);
-        let substeps = if clamped_dt > 0.016 { 2 } else { 1 };
-        let h = clamped_dt / substeps as f32;
-        for _ in 0..substeps {
-            let force = self.stiffness * (target - self.value) - self.damping * self.velocity;
-            self.velocity += force * h;
-            self.value += self.velocity * h;
-        }
+        let dt_f = if dt.is_finite() {
+            dt.clamp(0.001, 0.05) as f64
+        } else {
+            0.016
+        };
+        let omega_0 = (self.stiffness as f64).sqrt();
+        let damping = (self.damping as f64).max(0.0);
+        let zeta = damping / (2.0 * omega_0);
+        let x0 = (self.value - target) as f64;
+        let v0 = self.velocity as f64;
+
+        let (x_dt, v_dt) = if zeta < 1.0 - 1e-4 {
+            let omega_d = omega_0 * (1.0 - zeta * zeta).sqrt();
+            let e = (-zeta * omega_0 * dt_f).exp();
+            let (sin_wt, cos_wt) = (omega_d * dt_f).sin_cos();
+            let x = e * (x0 * cos_wt + ((v0 + zeta * omega_0 * x0) / omega_d) * sin_wt);
+            let v = e
+                * (v0 * cos_wt
+                    - ((omega_0 * omega_0 * x0 + zeta * omega_0 * v0) / omega_d) * sin_wt);
+            (x, v)
+        } else if (zeta - 1.0).abs() <= 1e-4 {
+            let e = (-omega_0 * dt_f).exp();
+            let x = e * (x0 + (v0 + omega_0 * x0) * dt_f);
+            let v = e * (v0 - (v0 + omega_0 * x0) * omega_0 * dt_f);
+            (x, v)
+        } else {
+            let gamma = omega_0 * (zeta * zeta - 1.0).sqrt();
+            let r1 = -zeta * omega_0 + gamma;
+            let r2 = -zeta * omega_0 - gamma;
+            let c2 = (v0 - r1 * x0) / (r2 - r1);
+            let c1 = x0 - c2;
+            let e1 = (r1 * dt_f).exp();
+            let e2 = (r2 * dt_f).exp();
+            (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+        };
+
+        self.value = target + x_dt as f32;
+        self.velocity = v_dt as f32;
         if (target - self.value).abs() < 0.0015 && self.velocity.abs() < 0.01 {
             self.value = target;
             self.velocity = 0.0;
@@ -390,18 +420,18 @@ impl VelvaTheme {
         // Dynamic and Vibrant show the cover itself through a softened glass layer.
         let intensity = blur_intensity.clamp(0.20, 1.50);
         let layer_opacity = if subtle {
-            (0.72 * intensity).clamp(0.25, 0.92)
+            (0.82 * intensity).clamp(0.35, 0.94)
         } else {
-            (0.84 * intensity).clamp(0.30, 0.95)
+            (0.92 * intensity).clamp(0.45, 0.98)
         };
         let progress = ambient.progress(power_saver);
-        let expanded_rect = rect.expand(rect.width().max(rect.height()) * 0.05);
-        let uv = cover_uv_rect(Vec2::splat(160.0), expanded_rect.size());
+        let expanded_rect = rect.expand(rect.width().max(rect.height()) * 0.015);
 
         if progress < 1.0 {
             if let Some(prev) = &ambient.prev_blur {
                 let alpha = ((1.0 - progress) * layer_opacity * 255.0).round() as u8;
                 if alpha > 0 {
+                    let uv = cover_uv_rect(prev.size_vec2(), expanded_rect.size());
                     p.image(
                         prev.id(),
                         expanded_rect,
@@ -414,6 +444,7 @@ impl VelvaTheme {
         if let Some(curr) = &ambient.curr_blur {
             let alpha = (progress * layer_opacity * 255.0).round() as u8;
             if alpha > 0 {
+                let uv = cover_uv_rect(curr.size_vec2(), expanded_rect.size());
                 p.image(
                     curr.id(),
                     expanded_rect,
@@ -426,9 +457,8 @@ impl VelvaTheme {
         p.rect_filled(
             rect,
             0.0,
-            Color32::from_rgba_unmultiplied(8, 10, 16, if subtle { 52 } else { 34 }),
+            Color32::from_rgba_unmultiplied(6, 8, 12, if subtle { 64 } else { 36 }),
         );
-        paint_cover_scrim(&p, rect);
     }
 
     /// Máscara de desvanecimiento vertical superior/inferior: no-op para no pintar franjas negras
@@ -565,8 +595,8 @@ impl VelvaTheme {
         // Degradado diagonal 45° idéntico a HarmonyOS buildMixCard
         let tl = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 158);
         let tr = Color32::from_rgba_unmultiplied(tint.r() / 2, tint.g() / 2, tint.b() / 2, 76);
-        let bl = Color32::from_rgba_unmultiplied(0, 0, 0, 145);
-        let br = Color32::from_rgba_unmultiplied(0, 0, 0, 198);
+        let bl = Color32::from_rgba_unmultiplied(0, 0, 0, 72);
+        let br = Color32::from_rgba_unmultiplied(0, 0, 0, 110);
         paint_rounded_gradient_rect(painter, rect, clamped_r, tl, tr, br, bl);
 
         let border = if active {
@@ -579,12 +609,12 @@ impl VelvaTheme {
         painter.rect_stroke(rect, clamped_r as u8, border, egui::StrokeKind::Inside);
     }
 
-    /// Hero card "My Wave" exacta de HarmonyOS buildMyWaveHeroCard (186px, blur 0.32, glow 78%/24%, scrim 135°).
+    /// Hero card "My Wave" con silueta nítida de carátula y velo uniforme de cristal.
     pub fn paint_hero_banner(
         ui: &egui::Ui,
         rect: Rect,
         frosted_cover_tex: Option<&TextureHandle>,
-        dom_color: Color32,
+        _dom_color: Color32,
         radius: f32,
     ) {
         let clamped_r = radius.clamp(0.0, (rect.width().min(rect.height()) * 0.5).min(255.0));
@@ -601,30 +631,15 @@ impl VelvaTheme {
             egui::Image::from_texture((tex.id(), rect.size()))
                 .uv(uv)
                 .corner_radius(CornerRadius::same(clamped_r as u8))
-                .tint(Color32::from_white_alpha(86))
+                .tint(Color32::from_white_alpha(195))
                 .paint_at(ui, rect);
         }
 
-        {
-            let clipped = painter.with_clip_rect(rect);
-            paint_radial_glow(
-                &clipped,
-                Pos2::new(
-                    rect.left() + rect.width() * 0.78,
-                    rect.top() + rect.height() * 0.24,
-                ),
-                rect.width().max(rect.height()) * 0.90,
-                dom_color,
-                0.34,
-            );
-        }
-
-        // Scrim esmerilado suave traslúcido estilo vidrio
-        let s_tl = Color32::from_rgba_premultiplied(22, 22, 26, 26);
-        let s_tr = Color32::from_rgba_unmultiplied(14, 14, 18, 64);
-        let s_bl = Color32::from_rgba_unmultiplied(10, 10, 14, 96);
-        let s_br = Color32::from_rgba_unmultiplied(10, 10, 14, 128);
-        paint_rounded_gradient_rect(painter, rect, clamped_r, s_tl, s_tr, s_br, s_bl);
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(clamped_r as u8),
+            Color32::from_rgba_unmultiplied(8, 10, 14, 68),
+        );
 
         painter.rect_stroke(
             rect,
@@ -807,29 +822,6 @@ fn paint_vertical_scrim(painter: &egui::Painter, rect: Rect, subtle: bool) {
     painter.add(mesh);
 }
 
-fn paint_cover_scrim(painter: &egui::Painter, rect: Rect) {
-    let y0 = rect.top();
-    let y1 = rect.top() + rect.height() * 0.50;
-    let y2 = rect.bottom();
-    let c0 = Color32::from_rgba_unmultiplied(0, 0, 0, 16);
-    let c1 = Color32::from_rgba_unmultiplied(0, 0, 0, 38);
-    let c2 = Color32::from_rgba_unmultiplied(0, 0, 0, 68);
-
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(Pos2::new(rect.left(), y0), c0);
-    mesh.colored_vertex(Pos2::new(rect.right(), y0), c0);
-    mesh.colored_vertex(Pos2::new(rect.left(), y1), c1);
-    mesh.colored_vertex(Pos2::new(rect.right(), y1), c1);
-    mesh.colored_vertex(Pos2::new(rect.left(), y2), c2);
-    mesh.colored_vertex(Pos2::new(rect.right(), y2), c2);
-    for band in 0..2u32 {
-        let b = band * 2;
-        mesh.add_triangle(b, b + 1, b + 3);
-        mesh.add_triangle(b, b + 3, b + 2);
-    }
-    painter.add(mesh);
-}
-
 pub fn paint_radial_glow(
     painter: &egui::Painter,
     center: Pos2,
@@ -994,7 +986,8 @@ const REAL_CONSTELLATION_LINES: &[(usize, usize)] = &[
     (41, 42),
 ];
 
-/// Convierte coordenadas ecuatoriales reales (RA en horas, Dec en grados) a pantalla (Azimut/Altitud -> proyección cenital).
+/// Convierte coordenadas ecuatoriales reales (RA en horas, Dec en grados) a pantalla
+/// mediante refracción atmosférica de Bennett y proyección estereográfica conforme cenital.
 fn project_celestial_to_screen(
     ra_hours: f32,
     dec_deg: f32,
@@ -1011,18 +1004,35 @@ fn project_celestial_to_screen(
     if alt_rad < -0.12 {
         return None;
     }
+
+    // Refracción atmosférica de Bennett (en minutos de arco, para altitudes positivas/cercanas al horizonte)
+    let alt_deg = alt_rad.to_degrees();
+    let r_arcmin = if alt_deg >= -1.0 {
+        let arg_deg = alt_deg + 7.31 / (alt_deg + 4.4);
+        (1.0 / arg_deg.to_radians().tan()).max(0.0)
+    } else {
+        // Suavizado hasta 0 por debajo de -1° para evitar la singularidad en -4.4°
+        let arg_m1 = -1.0_f32 + 7.31 / (-1.0_f32 + 4.4);
+        let r_m1 = (1.0 / arg_m1.to_radians().tan()).max(0.0);
+        let t = ((alt_rad + 0.12) / ((-1.0_f32).to_radians() + 0.12)).clamp(0.0, 1.0);
+        r_m1 * t
+    };
+    let a_app_deg = (alt_deg + r_arcmin / 60.0).min(90.0);
+    let a_app_rad = a_app_deg.to_radians();
+
     let cos_alt = alt_rad.cos().max(0.001);
     let sin_az = -ha_rad.sin() * dec_rad.cos() / cos_alt;
     let cos_az = (dec_rad.sin() - lat_rad.sin() * sin_alt) / (lat_rad.cos().max(0.001) * cos_alt);
     let az_rad = sin_az.atan2(cos_az);
 
-    // Proyección estereográfica suave sobre la bóveda visible
-    let zenith_dist = ((std::f32::consts::FRAC_PI_2 - alt_rad)
-        / (std::f32::consts::FRAC_PI_2 + 0.12))
-        .clamp(0.0, 1.05);
-    let cx = rect.center().x + az_rad.sin() * zenith_dist * (rect.width() * 0.54);
-    let cy = rect.center().y - az_rad.cos() * zenith_dist * (rect.height() * 0.52);
-    let horizon_fade = ((alt_rad + 0.12) / 0.32).clamp(0.0, 1.0);
+    // Proyección estereográfica conforme cenital: d_z = tan((FRAC_PI_2 - a_app_rad) / 2.0)
+    let d_z = ((std::f32::consts::FRAC_PI_2 - a_app_rad) * 0.5)
+        .tan()
+        .clamp(0.0, 1.15);
+    let sky_radius = rect.width().min(rect.height()) * 0.52;
+    let cx = rect.center().x + az_rad.sin() * d_z * sky_radius;
+    let cy = rect.center().y - az_rad.cos() * d_z * sky_radius;
+    let horizon_fade = ((a_app_rad + 0.12) / 0.32).clamp(0.0, 1.0);
     Some((Pos2::new(cx, cy), horizon_fade))
 }
 
@@ -1213,7 +1223,8 @@ fn paint_sky_background(
         + 360.985_647_366_29 * (jd - 2_451_545.0)
         + 0.000_387_933 * centuries.powi(2)
         - centuries.powi(3) / 38_710_000.0;
-    let lst_deg = (gmst + t as f64 * 0.15).rem_euclid(360.0) as f32;
+    let lambda_obs = (now_local.offset().local_minus_utc() as f64 / 3600.0) * 15.0;
+    let lst_deg = (gmst + lambda_obs + t as f64 * 0.15).rem_euclid(360.0) as f32;
     let lat_deg = 10.0;
 
     let mut constellation_positions = Vec::with_capacity(REAL_CONSTELLATION_STARS.len());

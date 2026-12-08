@@ -165,6 +165,8 @@ struct VelvaSymphoniaSource {
     spec: SignalSpec,
     buffer: SampleBuffer<i16>,
     current_frame_offset: usize,
+    prebuf: Vec<i16>,
+    prebuf_offset: usize,
     total_duration: Option<Duration>,
 }
 
@@ -246,8 +248,46 @@ impl VelvaSymphoniaSource {
             spec,
             buffer,
             current_frame_offset: 0,
+            prebuf: Vec::new(),
+            prebuf_offset: 0,
             total_duration,
         })
+    }
+
+    fn prebuffer_for_normalization(&mut self) {
+        if !self.prebuf.is_empty() {
+            return;
+        }
+        let sr = self.sample_rate().clamp(8_000, 192_000) as usize;
+        let ch = (self.channels() as usize).clamp(1, 8);
+        let target_active = (sr * ch).clamp(8_192, 96_000);
+        let max_total = (sr * ch * 6).clamp(16_384, 600_000);
+
+        let mut active_count = 0usize;
+        if self.current_frame_offset < self.buffer.len() {
+            let remaining = &self.buffer.samples()[self.current_frame_offset..];
+            active_count += remaining.iter().filter(|s| s.unsigned_abs() >= 132).count();
+            self.prebuf.extend_from_slice(remaining);
+            self.current_frame_offset = self.buffer.len();
+        }
+
+        while active_count < target_active && self.prebuf.len() < max_total {
+            if !self.refill() {
+                break;
+            }
+            let samples = self.buffer.samples();
+            active_count += samples.iter().filter(|s| s.unsigned_abs() >= 132).count();
+            self.prebuf.extend_from_slice(samples);
+            self.current_frame_offset = self.buffer.len();
+        }
+    }
+
+    fn normalization_samples(&self) -> &[i16] {
+        if !self.prebuf.is_empty() {
+            &self.prebuf
+        } else {
+            self.buffer.samples()
+        }
     }
 
     fn decode_first_valid_packet(
@@ -323,6 +363,15 @@ impl Iterator for VelvaSymphoniaSource {
 
     #[inline]
     fn next(&mut self) -> Option<i16> {
+        if self.prebuf_offset < self.prebuf.len() {
+            let sample = self.prebuf[self.prebuf_offset];
+            self.prebuf_offset += 1;
+            if self.prebuf_offset >= self.prebuf.len() {
+                self.prebuf = Vec::new();
+                self.prebuf_offset = 0;
+            }
+            return Some(sample);
+        }
         if self.current_frame_offset >= self.buffer.len() && !self.refill() {
             return None;
         }
@@ -335,7 +384,11 @@ impl Iterator for VelvaSymphoniaSource {
 impl Source for VelvaSymphoniaSource {
     #[inline]
     fn current_frame_len(&self) -> Option<usize> {
-        Some(self.buffer.len().saturating_sub(self.current_frame_offset))
+        if self.prebuf_offset < self.prebuf.len() {
+            Some(self.prebuf.len() - self.prebuf_offset)
+        } else {
+            Some(self.buffer.len().saturating_sub(self.current_frame_offset))
+        }
     }
 
     #[inline]
@@ -370,6 +423,9 @@ impl Source for VelvaSymphoniaSource {
                 underlying_source: "VelvaSymphoniaSource",
             })?;
 
+        self.prebuf = Vec::new();
+        self.prebuf_offset = 0;
+
         let mut samples_to_pass = seeked.required_ts.saturating_sub(seeked.actual_ts);
         let channels = self.channels() as usize;
         loop {
@@ -403,70 +459,94 @@ impl Source for VelvaSymphoniaSource {
 
 #[derive(Clone, Copy, Default)]
 struct BiquadFilter {
-    b0: f32,
-    b1: f32,
-    b2: f32,
     a1: f32,
     a2: f32,
-    z1: f32,
-    z2: f32,
+    a3: f32,
+    m1: f32,
+    s1: f32,
+    s2: f32,
+    active: bool,
 }
 
 impl BiquadFilter {
+    /// Updates Cytomic / Zavalishin TPT-ZDF State Variable Filter coefficients for a peaking EQ band.
+    /// Does not reset `s1`/`s2` so real-time parameter updates remain click-free.
     fn set_peaking(&mut self, sample_rate: f32, freq_hz: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 || sample_rate <= 0.0 {
-            self.b0 = 1.0;
-            self.b1 = 0.0;
-            self.b2 = 0.0;
-            self.a1 = 0.0;
-            self.a2 = 0.0;
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || !gain_db.is_finite()
+            || gain_db.abs() < 0.05
+        {
+            self.m1 = 0.0;
+            self.active = false;
             return;
         }
-        let f0 = freq_hz.min(sample_rate * 0.45).max(20.0);
+        let f0 = freq_hz.max(20.0);
+        let q = q.max(0.1);
         let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = std::f32::consts::TAU * f0 / sample_rate;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let g = (std::f32::consts::PI * (f0 / sample_rate).clamp(0.0001, 0.49)).tan();
+        let k = 1.0 / (q * a);
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let m1 = k * (a * a - 1.0);
 
-        let b0 = 1.0 + alpha * a;
-        let b1 = -2.0 * cos_w0;
-        let b2 = 1.0 - alpha * a;
-        let a0 = 1.0 + alpha / a;
-        let a1 = -2.0 * cos_w0;
-        let a2 = 1.0 - alpha / a;
-
-        self.b0 = b0 / a0;
-        self.b1 = b1 / a0;
-        self.b2 = b2 / a0;
-        self.a1 = a1 / a0;
-        self.a2 = a2 / a0;
+        self.a1 = a1;
+        self.a2 = a2;
+        self.a3 = a3;
+        self.m1 = m1;
+        self.active = true;
     }
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
         let x = if x.is_finite() { x } else { 0.0 };
-        let y = self.b0 * x + self.z1;
-        if !y.is_finite() {
+        if !self.active {
+            return x;
+        }
+        let v3 = x - self.s2;
+        let v1 = self.a1 * self.s1 + self.a2 * v3;
+        let v2 = self.s2 + self.a2 * self.s1 + self.a3 * v3;
+        let next_s1 = 2.0 * v1 - self.s1;
+        let next_s2 = 2.0 * v2 - self.s2;
+        let y = x + self.m1 * v1;
+        if !y.is_finite() || !next_s1.is_finite() || !next_s2.is_finite() {
             self.reset();
             return 0.0;
         }
-        let z1 = self.b1 * x - self.a1 * y + self.z2;
-        let z2 = self.b2 * x - self.a2 * y;
-        self.z1 = if z1.abs() < 1.0e-20 { 0.0 } else { z1 };
-        self.z2 = if z2.abs() < 1.0e-20 { 0.0 } else { z2 };
+        self.s1 = if next_s1.abs() < 1.0e-20 { 0.0 } else { next_s1 };
+        self.s2 = if next_s2.abs() < 1.0e-20 { 0.0 } else { next_s2 };
         y
     }
 
     fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+    }
+}
+
+#[inline]
+fn flush_denormal(v: f32) -> f32 {
+    if v.abs() < 1.0e-20 {
+        0.0
+    } else {
+        v
     }
 }
 
 #[derive(Clone, Copy, Default)]
 struct OnePoleBandTracker {
-    lp_bass: f32,
-    lp_mid: f32,
+    lp_bass_1: f32,
+    lp_bass_2: f32,
+    lp_mid_1: f32,
+    lp_mid_2: f32,
+    hp_mid_1: f32,
+    hp_mid_2: f32,
+    lp_high: f32,
+    prev_b1: f32,
+    prev_b2: f32,
     env_bass: f32,
     env_mid: f32,
     env_high: f32,
@@ -475,28 +555,109 @@ struct OnePoleBandTracker {
 impl OnePoleBandTracker {
     #[inline]
     fn process(&mut self, x: f32) -> (f32, f32, f32) {
-        // Separación ultraligera de 3 bandas (Sub-Bass ~75Hz, Mid/Vocal ~1kHz, Presence/Highs >4kHz)
-        self.lp_bass += 0.011 * (x - self.lp_bass);
-        let bass = self.lp_bass;
-        self.lp_mid += 0.145 * (x - self.lp_mid);
-        let mid = self.lp_mid - bass;
-        let high = x - self.lp_mid;
+        let x = if x.is_finite() { x } else { 0.0 };
 
-        let b_abs = (bass.abs() * 3.4).min(1.8);
-        let m_abs = (mid.abs() * 3.1).min(1.8);
-        let h_abs = (high.abs() * 4.5).min(1.8);
+        // 2nd-order (12 dB/oct) Sub-Bass low-pass (~55-80 Hz) isolating kick from 150-300 Hz vocals
+        self.lp_bass_1 = flush_denormal(self.lp_bass_1 + 0.009 * (x - self.lp_bass_1));
+        self.lp_bass_2 = flush_denormal(self.lp_bass_2 + 0.009 * (self.lp_bass_1 - self.lp_bass_2));
+        let b = self.lp_bass_2;
 
+        // Teager-Kaiser Energy Operator (TKEO) on sub-bass for instantaneous kick transient tracking
+        let psi = (b * b - self.prev_b1 * self.prev_b2).max(0.0);
+        self.prev_b2 = self.prev_b1;
+        self.prev_b1 = b;
+        let tkeo = psi.sqrt();
+
+        // 2nd-order Mid/High crossover (~1.5 kHz) with 12 dB/oct HPF + 12 dB/oct LPF (24 dB/oct total slopes)
+        self.lp_mid_1 = flush_denormal(self.lp_mid_1 + 0.22 * (x - self.lp_mid_1));
+        self.lp_mid_2 = flush_denormal(self.lp_mid_2 + 0.22 * (self.lp_mid_1 - self.lp_mid_2));
+
+        self.hp_mid_1 = flush_denormal(self.hp_mid_1 + 0.009 * (self.lp_mid_2 - self.hp_mid_1));
+        let mid_1 = self.lp_mid_2 - self.hp_mid_1;
+        self.hp_mid_2 = flush_denormal(self.hp_mid_2 + 0.009 * (mid_1 - self.hp_mid_2));
+        let mid = mid_1 - self.hp_mid_2;
+
+        let hp_high_1 = x - self.lp_mid_1;
+        self.lp_high = flush_denormal(self.lp_high + 0.22 * (hp_high_1 - self.lp_high));
+        let high = hp_high_1 - self.lp_high;
+
+        let b_abs = (b.abs() * 4.2 + tkeo * 7.0).min(1.8);
+        let m_abs = (mid.abs() * 3.2).min(1.8);
+        let h_abs = (high.abs() * 4.8).min(1.8);
+
+        let att_bass = (0.014 + tkeo * 12.0).clamp(0.014, 0.85);
         let att = 0.0085_f32;
         let rel = 0.00045_f32;
-        self.env_bass += if b_abs > self.env_bass { att } else { rel } * (b_abs - self.env_bass);
-        self.env_mid += if m_abs > self.env_mid { att } else { rel } * (m_abs - self.env_mid);
-        self.env_high += if h_abs > self.env_high { att } else { rel } * (h_abs - self.env_high);
+        self.env_bass = flush_denormal(
+            self.env_bass + if b_abs > self.env_bass { att_bass } else { rel } * (b_abs - self.env_bass),
+        );
+        self.env_mid = flush_denormal(
+            self.env_mid + if m_abs > self.env_mid { att } else { rel } * (m_abs - self.env_mid),
+        );
+        self.env_high = flush_denormal(
+            self.env_high + if h_abs > self.env_high { att } else { rel } * (h_abs - self.env_high),
+        );
 
         (
-            self.env_bass.clamp(0.0, 1.0),
+            (self.env_bass + tkeo * 2.0).clamp(0.0, 1.0),
             self.env_mid.clamp(0.0, 1.0),
             self.env_high.clamp(0.0, 1.0),
         )
+    }
+}
+
+/// Computes an approximate K-weighted perceptual RMS over active (`|v| >= 0.004`) samples.
+/// Attenuates sub-bass (< 45 Hz) via cascaded HPF and emphasizes 1-4 kHz presence.
+fn compute_perceptual_rms(samples: &[i16], sample_rate: f32, channels: usize) -> Option<f32> {
+    if samples.is_empty() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+        return None;
+    }
+    let ch = channels.clamp(1, 8);
+    let sr = sample_rate.max(8000.0);
+    let rc_hp = 1.0 / (std::f32::consts::TAU * 30.0);
+    let dt = 1.0 / sr;
+    let alpha_hp = (rc_hp / (rc_hp + dt)).clamp(0.5, 0.9999);
+
+    let mut hp1 = [0.0_f32; 8];
+    let mut hp2 = [0.0_f32; 8];
+    let mut px1 = [0.0_f32; 8];
+    let mut px2 = [0.0_f32; 8];
+    let mut presence = [BiquadFilter::default(); 8];
+    for f in &mut presence[..ch] {
+        f.set_peaking(sr, 2200.0, 0.65, 4.0);
+    }
+
+    let mut sum_sq = 0.0_f64;
+    let mut active_count = 0usize;
+
+    for (idx, &s) in samples.iter().enumerate() {
+        let c = idx % ch;
+        let v = s as f32 / 32768.0;
+
+        let y1 = alpha_hp * (hp1[c] + v - px1[c]);
+        px1[c] = v;
+        hp1[c] = y1;
+
+        let y2 = alpha_hp * (hp2[c] + y1 - px2[c]);
+        px2[c] = y1;
+        hp2[c] = y2;
+
+        let w = presence[c].process(y2);
+        if v.abs() >= 0.004 && w.is_finite() {
+            let wf = w as f64;
+            sum_sq += wf * wf;
+            active_count += 1;
+        }
+    }
+
+    if active_count < 64 {
+        return None;
+    }
+    let rms = (sum_sq / active_count as f64).sqrt() as f32;
+    if rms.is_finite() && rms > 0.0 {
+        Some(rms)
+    } else {
+        None
     }
 }
 
@@ -1047,7 +1208,7 @@ impl VelvaAudioEngine {
             .as_ref()
             .ok_or_else(|| VelvaAudioError::OutputInit("No audio output device".to_string()))?;
 
-        let source = match VelvaSymphoniaSource::from_bytes(bytes, stream.mime_type.as_deref()) {
+        let mut source = match VelvaSymphoniaSource::from_bytes(bytes, stream.mime_type.as_deref()) {
             Ok(s) => s,
             Err(e) => {
                 self.set_error(&e.to_string());
@@ -1077,21 +1238,15 @@ impl VelvaAudioEngine {
             })
             .unwrap_or((0.85, 1.0, VelvaMixCurve::EqualPower, 3.0, true, true));
 
-        // Estimación rápida de RMS sobre el buffer inicial para Normalización LUFS y detección de cola silenciosa
-        let mut sum_sq = 0.0_f64;
-        let mut count_s = 0usize;
-        for &s in source.buffer.samples() {
-            let v = s as f64 / 32768.0;
-            sum_sq += v * v;
-            count_s += 1;
-        }
-        let init_rms = if count_s > 0 {
-            (sum_sq / count_s as f64).sqrt() as f32
-        } else {
-            0.18
-        };
-        let norm_gain = if norm_enabled && init_rms > 0.015 {
-            (0.20 / init_rms).clamp(0.72, 1.38)
+        // Estimación perceptual de RMS (K-Weighting ligero) inspeccionando paquetes activos e ignorando silencio digital inicial
+        let norm_gain = if norm_enabled {
+            source.prebuffer_for_normalization();
+            let sr = source.sample_rate().max(8000) as f32;
+            let ch = (source.channels() as usize).clamp(1, 8);
+            match compute_perceptual_rms(source.normalization_samples(), sr, ch) {
+                Some(init_rms) if init_rms > 0.015 => (0.20 / init_rms).clamp(0.72, 1.38),
+                _ => 1.0,
+            }
         } else {
             1.0
         };
@@ -1361,14 +1516,137 @@ mod dsp_golden_tests {
             let y = f.process(0.0);
             assert!(y.is_finite());
         }
-        assert_eq!(f.z1, 0.0);
-        assert_eq!(f.z2, 0.0);
+        assert_eq!(f.s1, 0.0);
+        assert_eq!(f.s2, 0.0);
 
         // Force denormal state and verify flush to 0.0
-        f.z1 = 1.0e-25;
-        f.z2 = -1.0e-25;
+        f.s1 = 1.0e-25;
+        f.s2 = -1.0e-25;
         let _ = f.process(0.0);
-        assert_eq!(f.z1, 0.0);
-        assert_eq!(f.z2, 0.0);
+        assert_eq!(f.s1, 0.0);
+        assert_eq!(f.s2, 0.0);
+    }
+
+    #[test]
+    fn dsp_svf_nyquist_un_cramped_and_smooth_param_update() {
+        let fs = 44_100.0_f32;
+        let mut f = BiquadFilter::default();
+        f.set_peaking(fs, 14_000.0, 1.0, 6.0);
+
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        for i in 0..2048 {
+            let x = 0.25_f32 * (std::f32::consts::TAU * 14_000.0 * i as f32 / fs).sin();
+            let y = f.process(x);
+            if i >= 1024 {
+                in_sq += (x as f64) * (x as f64);
+                out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let ratio_14k = (out_sq / in_sq).sqrt();
+        assert!(
+            ratio_14k > 1.90 && ratio_14k < 2.10,
+            "expected ~+6 dB at 14kHz, got ratio {ratio_14k}"
+        );
+
+        // Real-time EQ update must preserve integrator states s1/s2 (no reset clicks)
+        let saved_s1 = f.s1;
+        let saved_s2 = f.s2;
+        assert!(saved_s1 != 0.0 || saved_s2 != 0.0);
+        f.set_peaking(fs, 14_000.0, 1.0, 3.0);
+        assert_eq!(f.s1, saved_s1);
+        assert_eq!(f.s2, saved_s2);
+
+        // Off-band 200 Hz remains unity gain
+        let mut f_low = BiquadFilter::default();
+        f_low.set_peaking(fs, 14_000.0, 1.0, 6.0);
+        let mut in_sq_low = 0.0_f64;
+        let mut out_sq_low = 0.0_f64;
+        for i in 0..2048 {
+            let x = 0.25_f32 * (std::f32::consts::TAU * 200.0 * i as f32 / fs).sin();
+            let y = f_low.process(x);
+            if i >= 1024 {
+                in_sq_low += (x as f64) * (x as f64);
+                out_sq_low += (y as f64) * (y as f64);
+            }
+        }
+        let ratio_200 = (out_sq_low / in_sq_low).sqrt();
+        assert!((ratio_200 - 1.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn dsp_band_tracker_vocal_isolation_and_kick_tkeo() {
+        let fs = 44_100.0_f32;
+        let mut bass_tracker = OnePoleBandTracker::default();
+        let mut sum_bass_55 = 0.0_f32;
+        for i in 0..15_000 {
+            let x = 0.30_f32 * (std::f32::consts::TAU * 55.0 * i as f32 / fs).sin();
+            let (b, m, h) = bass_tracker.process(x);
+            assert!((0.0..=1.0).contains(&b) && (0.0..=1.0).contains(&m) && (0.0..=1.0).contains(&h));
+            if i >= 14_000 {
+                sum_bass_55 += b;
+            }
+        }
+        assert!(sum_bass_55 / 1000.0 > 0.65);
+
+        let mut vocal_tracker = OnePoleBandTracker::default();
+        let mut sum_bass_220 = 0.0_f32;
+        let mut sum_mid_220 = 0.0_f32;
+        for i in 0..15_000 {
+            let x = 0.30_f32 * (std::f32::consts::TAU * 220.0 * i as f32 / fs).sin();
+            let (b, m, h) = vocal_tracker.process(x);
+            assert!((0.0..=1.0).contains(&b) && (0.0..=1.0).contains(&m) && (0.0..=1.0).contains(&h));
+            if i >= 14_000 {
+                sum_bass_220 += b;
+                sum_mid_220 += m;
+            }
+        }
+        let avg_bass_220 = sum_bass_220 / 1000.0;
+        let avg_mid_220 = sum_mid_220 / 1000.0;
+        assert!(avg_bass_220 < 0.22, "220 Hz vocal leaked into bass: {avg_bass_220}");
+        assert!(avg_mid_220 > 0.60, "220 Hz vocal mid energy too low: {avg_mid_220}");
+    }
+
+    #[test]
+    fn dsp_perceptual_rms_skips_initial_silence_and_weights_presence() {
+        let fs = 44_100.0_f32;
+        let silence = vec![0_i16; 4096];
+        assert_eq!(compute_perceptual_rms(&silence, fs, 2), None);
+
+        let dither: Vec<i16> = (0..4096).map(|i| ((i % 200) - 100) as i16).collect();
+        assert_eq!(compute_perceptual_rms(&dither, fs, 2), None);
+
+        let active_1k: Vec<i16> = (0..88_200)
+            .map(|i| {
+                let frame = i / 2;
+                (0.25_f32 * 32768.0 * (std::f32::consts::TAU * 1000.0 * frame as f32 / fs).sin())
+                    .round() as i16
+            })
+            .collect();
+        let mut with_leading_silence = vec![0_i16; 88_200];
+        with_leading_silence.extend_from_slice(&active_1k);
+
+        let rms_direct = compute_perceptual_rms(&active_1k, fs, 2).expect("direct active rms");
+        let rms_silent_intro =
+            compute_perceptual_rms(&with_leading_silence, fs, 2).expect("silent-intro active rms");
+        assert!((rms_direct - rms_silent_intro).abs() < 0.01);
+
+        let sub_30hz: Vec<i16> = (0..88_200)
+            .map(|i| {
+                let frame = i / 2;
+                (0.30_f32 * 32768.0 * (std::f32::consts::TAU * 30.0 * frame as f32 / fs).sin())
+                    .round() as i16
+            })
+            .collect();
+        let presence_2k: Vec<i16> = (0..88_200)
+            .map(|i| {
+                let frame = i / 2;
+                (0.20_f32 * 32768.0 * (std::f32::consts::TAU * 2000.0 * frame as f32 / fs).sin())
+                    .round() as i16
+            })
+            .collect();
+        let rms_30 = compute_perceptual_rms(&sub_30hz, fs, 2).expect("30Hz rms");
+        let rms_2k = compute_perceptual_rms(&presence_2k, fs, 2).expect("2kHz rms");
+        assert!(rms_2k > rms_30 * 1.8);
     }
 }
